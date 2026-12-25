@@ -13,7 +13,9 @@ CREATE TABLE IF NOT EXISTS events (
   ts          INTEGER NOT NULL,           -- 事件发生时间（优先取客户端 timestamp）
   recv_ts     INTEGER NOT NULL,            -- 服务端接收时间（回退统计用）
   stale_exe   INTEGER NOT NULL DEFAULT 0,  -- 客户端标记：该事件来自一个**更旧的 exe 副本**（客户端判定，创建时定格）
-  version_below_max INTEGER NOT NULL DEFAULT 0  -- 服务端推断：本事件版本**低于该设备见过的最高版本**
+  version_below_max INTEGER NOT NULL DEFAULT 0,  -- 服务端推断：本事件版本**低于该设备见过的最高版本**
+  user_name   TEXT NOT NULL DEFAULT '',     -- 登录姓名（方案 B：明文独立字段；未登录为空）
+  user_email  TEXT NOT NULL DEFAULT ''      -- 登录邮箱（方案 B：明文独立字段；未登录为空）
 );
 -- 幂等：部分唯一索引，补发风暴重放不会重复计数、也不重复计费
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_event_id ON events(event_id) WHERE event_id <> '';
@@ -74,3 +76,8 @@ CREATE TABLE IF NOT EXISTS device_version (
 --    （见 src/index.ts 的 markVersionBelowMax，cron 每次跑都会自动补）。
 -- ⚠️ events 表**刻意没建 device_id 索引**（看板去重走 rollup），这条回填会**全表扫**，
 --    行数大时慎用（只在新版本上线后的短期窗口内跑）。
+--
+-- 登录身份迁移（2026-12-25）：现有库必须在部署新 Worker 前执行。
+--   ALTER TABLE events ADD COLUMN user_name TEXT NOT NULL DEFAULT '';
+--   ALTER TABLE events ADD COLUMN user_email TEXT NOT NULL DEFAULT '';
+-- 也可执行 migrations/2026-12-25-add-user-identity.sql；不能只跑本文件的 CREATE TABLE IF NOT EXISTS。

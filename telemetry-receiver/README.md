@@ -1,6 +1,6 @@
 # rbc-telemetry · 遥测接收端
 
-「机器人程序检查&转换工具」的匿名使用统计接收端。Cloudflare Worker + D1，部署在
+「机器人程序检查&转换工具」的使用统计接收端：匿名设备 ID + 可选登录身份。Cloudflare Worker + D1，部署在
 `telemetry.misakanet.org`（misakanet.org 账号下的**独立子域 custom domain**）。
 
 ## 契约正本在哪
@@ -56,6 +56,30 @@ GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置
 | 2xx（含 204） | 已收妥（204 = 服务端主动丢弃） | 移除队列，不重试 |
 | 4xx | 报文非法 | 丢弃且不重试 |
 | 5xx | 服务端故障 | 重试并入离线队列（靠 `event_id` 幂等兜底） |
+
+## 登录身份（2026-12-25，方案 B）
+
+- 新增事件 `user_login`，使用事件白名单共 13 项。
+- 已登录客户端在 `payload.data` 中携带明文 `user_name` / `user_email`；未登录省略。
+- Worker 独立校验：姓名 ≤24 Unicode 字符、邮箱 ≤64 字符，允许中文，拒绝控制字符与非法类型；`user_login` 必须至少带姓名或邮箱。非法身份返回 `400 bad_user_identity`。
+- 身份写入 `events.user_name/user_email`，不经过 ASCII `tag`；看板新增 `user_login`、`user_name`、`user_email` 指标。
+- 明文身份随 `events` 保留 90 天；`daily_rollup` 中的 `user_name/user_email` 聚合行也由 cron 按同周期清理。`user_login` 只是计数，可随普通聚合长期保留。
+
+### 现有 D1 的迁移与上线顺序
+
+**不能只部署 Worker**，也不能只执行 `schema.sql` 的 `CREATE TABLE IF NOT EXISTS`。现有库必须先执行：
+
+```bash
+npx wrangler d1 execute telemetry-db --remote --file migrations/2026-12-25-add-user-identity.sql
+```
+
+严格按以下顺序上线：
+
+1. 测试库执行迁移并部署测试 Worker，完成验收。
+2. 生产 D1 执行迁移。
+3. 部署生产 Worker。
+4. 验证 `user_login` 返回 200、D1 两列有值、看板出现身份指标。
+5. 发布携带登录身份的新客户端。旧客户端的匿名事件不受影响；新客户端若先发布，`user_login` 会被旧 Worker 以 `bad_name` 丢弃。
 
 **本仓新增的例外（契约正本已于 v3.4 覆盖，实施方 B 必须配合）**：
 
