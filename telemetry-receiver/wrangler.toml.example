@@ -47,12 +47,15 @@ RATE_LIMIT_PER_MIN = "120"
 DEVICE_LIMIT_PER_HOUR = "60"
 RETENTION_DAYS = "90"
 
+# 版本维度口径：raw=按事件自带版本分桶 | by_device_max=每设备归到其最新版本（已激活）
+# ⚠️ 必须是 [vars] 的成员：写在 [observability] 之后会被 TOML 解析成 observability 字段，
+#    Wrangler 会报 "Unexpected fields found in observability field"，**变量不会下发到 Worker**
+#    （Worker 会退回默认口径并在 /healthz 里显示 raw）。
+VERSION_DIMENSION_MODE = "by_device_max"
+
 [observability]
 enabled = true
 
 # DASHBOARD_TOKEN 走 secret：wrangler secret put DASHBOARD_TOKEN
 # INGEST_KEY 走 secret：wrangler secret put INGEST_KEY
 #   上报端必须带 X-Ingest-Key 头；未配置时服务端 fail closed（返 500，不放行）。
-
-# 版本维度口径：raw=按事件自带版本分桶 | by_device_max=每设备归到其最新版本（已激活）
-VERSION_DIMENSION_MODE = "by_device_max"
