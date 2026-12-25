@@ -73,6 +73,15 @@ GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置
 npx wrangler d1 execute telemetry-db --remote --file migrations/2026-12-25-add-user-identity.sql
 ```
 
+> ⚠️ **迁移「某个环境的库」时用绑定名 `DB`，别直接写库名**：
+> `wrangler d1 execute <参数>` 的参数如果是**数据库名**（如 `telemetry-db`），wrangler 会按
+> **账号内的库名**解析，**忽略 `--config` 里的绑定** → 在测试配置（`wrangler.test.toml`）下写
+> `telemetry-db` 仍会打到**生产库**。要按环境选库，用**绑定名**：
+>
+> ```bash
+> npx wrangler d1 execute DB --remote --config wrangler.test.toml --file migrations/2026-12-25-add-user-identity.sql
+> ```
+
 严格按以下顺序上线：
 
 1. 测试库执行迁移并部署测试 Worker，完成验收。
