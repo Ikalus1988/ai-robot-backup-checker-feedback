@@ -23,6 +23,18 @@
  *   3. 未知字段必须忽略而非报错 —— 客户端可能先于本 Worker 上线并带新字段
  */
 
+import { json, escapeHtml, compareVersions, timingSafeEqual, readBodyLimited } from "./util.ts";
+import {
+  handleFeedbackPost,
+  handleFeedbackList,
+  handleFeedbackPatch,
+  handleFeedbackScreenshot,
+  handleFeedbackExport,
+  feedbackCountsByEmail,
+  feedbackCountsByName,
+} from "./feedback.ts";
+import { loadIdentity, renderIdentityHtml, renderDashboardHtml } from "./dashboard.ts";
+
 export interface Env {
   DB: D1Database;
   WEBSITE_ID: string;
@@ -42,7 +54,14 @@ export interface Env {
   DEVICE_LIMIT_PER_HOUR?: string;
   /** 版本维度口径："raw"（按事件自带版本分桶，现状）| "by_device_max"（每设备归到其最新版本） */
   VERSION_DIMENSION_MODE?: string;
+  /** 每 isolate 每分钟允许的反馈请求数（令牌桶容量） */
+  FEEDBACK_RATE_LIMIT_PER_MIN?: string;
+  /** 每台设备每小时允许的反馈请求数 */
+  FEEDBACK_DEVICE_LIMIT_PER_HOUR?: string;
+  /** 可选：R2 bucket（存反馈截图）。绑了就优先用它，否则落 D1。 */
+  FEEDBACK_BUCKET?: R2Bucket;
 }
+
 
 // ── 白名单：显式数组常量，不要用前缀匹配 ──────────────────────
 const LIFECYCLE = ["app_installed", "app_opened"];
@@ -81,9 +100,6 @@ const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 // 存储闸门（超期未清行数）缺省值：保守（宁可早暂停也别让库无限长）
 const DEFAULT_BACKLOG_ROWS = 1000;
 
-const json = (status: number, obj: unknown) =>
-  new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
-
 export interface IdentityFields {
   userName: string;
   userEmail: string;
@@ -108,25 +124,6 @@ export function parseIdentityFields(data: Record<string, unknown>, requireIdenti
   if (userName === null || userEmail === null) return { ok: false, error: "bad_user_identity" };
   if (requireIdentity && !userName && !userEmail) return { ok: false, error: "bad_user_identity" };
   return { ok: true, identity: { userName, userEmail } };
-}
-
-// ── 常数时间比较 ──────────────────────────────────────────────
-// 共享密钥/看板口令都不能用 !== 比：常规字符串比较会在第一个不同字节处短路，
-// 攻击者可用响应时间差逐字节爆破。
-// 用同步实现（crypto.subtle.compare 是异步的，热路径上 await 会把一次请求
-// 拆成两个微任务，没有必要）。
-// 长度差也会被计入 diff —— 不因为「长度不等」就提前返回。
-function timingSafeEqual(a: string, b: string): boolean {
-  const la = a.length;
-  const lb = b.length;
-  let diff = la ^ lb;
-  const n = la > lb ? la : lb;
-  for (let i = 0; i < n; i++) {
-    const ca = i < la ? a.charCodeAt(i) : 0;
-    const cb = i < lb ? b.charCodeAt(i) : 0;
-    diff |= ca ^ cb;
-  }
-  return diff === 0;
 }
 
 // ── 配置错误：响亮失败，绝不静默 ──────────────────────────────
@@ -224,6 +221,25 @@ export default {
     const url = new URL(req.url);
     try {
       if (req.method === "POST" && url.pathname === "/api/send") return await handleSend(req, env, ctx);
+      if (req.method === "POST" && url.pathname === "/api/feedback") return await handleFeedbackPost(req, env);
+      if (req.method === "GET" && url.pathname === "/api/export/feedbacks") {
+        return await withDashboardAuth(req, url, env, () => handleFeedbackExport(req, env));
+      }
+      if (req.method === "GET" && url.pathname === "/api/feedbacks") {
+        return await withDashboardAuth(req, url, env, () => handleFeedbackList(req, url, env));
+      }
+      // /api/feedbacks/:feedback_id/screenshots/:sid
+      const shot = /^\/api\/feedbacks\/([^/]+)\/screenshots\/([^/]+)$/.exec(url.pathname);
+      if (req.method === "GET" && shot) {
+        return await withDashboardAuth(req, url, env, () =>
+          handleFeedbackScreenshot(env, decodeURIComponent(shot[1]), decodeURIComponent(shot[2])));
+      }
+      // /api/feedbacks/:feedback_id
+      const one = /^\/api\/feedbacks\/([^/]+)$/.exec(url.pathname);
+      if (req.method === "PATCH" && one) {
+        return await withDashboardAuth(req, url, env, () =>
+          handleFeedbackPatch(req, env, decodeURIComponent(one[1])));
+      }
       if (req.method === "GET" && url.pathname === "/dashboard") return await handleDashboard(req, url, env);
       if (req.method === "GET" && url.pathname === "/healthz") return await handleHealth(env);
       return notFound(url, req.method);
@@ -265,6 +281,11 @@ const ENDPOINT_HINT =
   "遥测接收端 rbc-telemetry · telemetry.misakanet.org\n" +
   "可用端点：\n" +
   "  POST /api/send      上报事件（客户端用这个，需带 X-Ingest-Key 头）\n" +
+  "  POST /api/feedback  应用内反馈（普通用户免 key，带错 key 才 401）\n" +
+  "  GET  /api/feedbacks            反馈列表（看板口令）\n" +
+  "  PATCH /api/feedbacks/:id       更新反馈状态/备注（看板口令）\n" +
+  "  GET  /api/feedbacks/:id/screenshots/:sid  反馈截图（看板口令）\n" +
+  "  GET  /api/export/feedbacks     反馈 CSV 导出（看板口令）\n" +
   "  GET  /dashboard    看板（Authorization: Bearer <口令>，兼容 ?token=）\n" +
   "  GET  /healthz      存活 + 今日闸门用量";
 
@@ -331,47 +352,8 @@ function checkIngestKey(req: Request, env: Env): Response | null {
 // 状态码定案：**413**（Payload Too Large）= 报文非法 = 4xx = 客户端丢弃不重试。
 //   （早先的 400 too_large 同样在 4xx 语义内，改成 413 是为了「语义更准 + 不与
 //     其它 400 混淆」；两者对客户端的行为完全一致：丢弃、不重试。）
+//   实现已下沉到 util.ts 的 readBodyLimited（反馈端点的 4MB 上限也用它）。
 const TOO_LARGE = 413;
-
-async function readBodyLimited(req: Request, limit: number): Promise<
-  { ok: true; text: string } | { ok: false; tooLarge: true }
-> {
-  // 1) 先看 Content-Length（绝大多数客户端都会带）→ 超限直接拒，不碰 body
-  const cl = req.headers.get("content-length");
-  if (cl !== null && cl !== "") {
-    const n = Number(cl);
-    // Content-Length 非法（NaN）→ 不信任它，走下面的流式读取兜底
-    if (Number.isFinite(n) && n > limit) return { ok: false, tooLarge: true };
-  }
-
-  // 2) 流式读取，边读边计数（chunked / 无 Content-Length / 头不可信）
-  const body = req.body;
-  if (!body) return { ok: true, text: "" };
-  const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > limit) {
-        // 立刻中止上游传输，别把 100MB 读进来
-        try { await reader.cancel(); } catch { /* 取消失败无所谓，已经拒了 */ }
-        return { ok: false, tooLarge: true };
-      }
-      chunks.push(value);
-    }
-  } catch {
-    // 读流失败（连接中断等）→ 当作报文读不出来，交由上层 5xx 处理（客户端会重试）
-    throw new Error("body read failed");
-  }
-  const buf = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
-  return { ok: true, text: new TextDecoder().decode(buf) };
-}
 
 // ── 每 isolate 令牌桶限流 ─────────────────────────────────────
 // ⚠️ **per-isolate**，不是全局精确限流：CF 会把请求分散到大量 isolate，
@@ -489,20 +471,6 @@ function liveVersionSql(env: Env): string {
 }
 
 interface TokenBucket { tokens: number; last: number }
-
-// ── 语义化版本比较（只比数字段，忽略 -beta 之类后缀）────────────
-// ⚠️ 不能按字符串比：'6.9.0' > '6.26.0'（字符串比会判反）。
-function compareVersions(a: string, b: string): number {
-  const pa = a.split(".");
-  const pb = b.split(".");
-  const n = Math.max(pa.length, pb.length);
-  for (let i = 0; i < n; i++) {
-    const na = parseInt(pa[i] ?? "0", 10) || 0;
-    const nb = parseInt(pb[i] ?? "0", 10) || 0;
-    if (na !== nb) return na < nb ? -1 : 1;
-  }
-  return 0;
-}
 
 /**
  * 服务端推断「这条事件来自更旧的 exe 副本」（契约 v3.9 第一步）。
@@ -910,6 +878,37 @@ function dashboardTokenFrom(req: Request, url: URL): { token: string | null; via
   return { token: null, via: null };
 }
 
+/**
+ * 管理 API 的统一鉴权包装：看板口令（Authorization: Bearer，兼容 ?token=）。
+ * fail closed：口令没配 → 一律拒绝（而不是「没配就谁都能看」）。
+ */
+async function withDashboardAuth(
+  req: Request,
+  url: URL,
+  env: Env,
+  run: () => Promise<Response>,
+): Promise<Response> {
+  if (!env.DASHBOARD_TOKEN) {
+    console.error("[auth] DASHBOARD_TOKEN 未配置 → 管理 API 拒绝访问（fail closed）");
+    return json(500, {
+      ok: false,
+      error: "misconfigured",
+      variable: "DASHBOARD_TOKEN",
+      message: "服务端未配置 DASHBOARD_TOKEN，管理接口拒绝访问。请执行 `wrangler secret put DASHBOARD_TOKEN`。",
+    });
+  }
+  const { token } = dashboardTokenFrom(req, url);
+  if (token === null || !timingSafeEqual(token, env.DASHBOARD_TOKEN)) {
+    console.warn(`[auth] 管理 API 未授权 → 401`);
+    return json(401, {
+      ok: false,
+      error: "unauthorized",
+      message: "缺少或错误的看板口令。请用 `Authorization: Bearer <口令>` 头（兼容 ?token=）。",
+    });
+  }
+  return await run();
+}
+
 async function handleDashboard(req: Request, url: URL, env: Env) {
   // fail closed：看板口令没配 → 拒绝（而不是「没配就谁都能看」或「谁都不能看但报 401」）
   if (!env.DASHBOARD_TOKEN) {
@@ -988,27 +987,22 @@ async function handleDashboard(req: Request, url: URL, env: Env) {
   const body = merged
     .map((r) => `<tr><td>${escapeHtml(r.day)}</td><td>${escapeHtml(r.metric)}</td><td>${escapeHtml(r.dim)}</td><td>${r.value}</td></tr>`)
     .join("");
-  const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<title>遥测看板 · robot-backup-checker</title>
-<style>body{font-family:system-ui,sans-serif;margin:2rem}table{border-collapse:collapse}
-td,th{border:1px solid #ddd;padding:4px 8px;font-size:14px}</style>
-<h1>遥测看板（UTC 自然日）</h1>
-<table><tr><th>日</th><th>指标</th><th>维度</th><th>值</th></tr>${body}</table>
-<p style="color:#666;font-size:13px">
-<b>今日</b>（${escapeHtml(today)}）为实时计算，与历史日口径一致；
-<b>gate_*</b> 为实时闸门计数（gate_dropped = 因闸门丢弃数，gate_paused = 存储闸门触发）。<br>
-dau = 发过 app_opened 的去重设备数 · new_users = 首见设备数 · events = 去重事件总数 ·
-feature_* = 各功能事件数 · err = 各错误事件数 ·
-user_login = 登录事件数 · user_name / user_email = 各姓名/邮箱<b>发过任意事件</b>的去重设备数 ·
-version = 各版本<b>发过任意事件</b>的去重设备数（可大于 dau：只发功能事件未发 app_opened 的设备计入 version 不计入 dau）。
-</p>`;
+
+  // 身份明细（已登录用户一览 + 最近事件明细）。
+  // ⚠️ 反馈数统计查 feedbacks 表：迁移还没跑时该表不存在 —— 那两个函数内部已兜底成空表，
+  //    看板不会因为「表还没建」整个 500。
+  const [fbByEmail, fbByName] = await Promise.all([
+    feedbackCountsByEmail(env),
+    feedbackCountsByName(env),
+  ]);
+  const identity = await loadIdentity(env, fbByEmail, fbByName);
+  const identityHtml = renderIdentityHtml(identity.users, identity.recent);
+
+  const html = renderDashboardHtml({ overviewBody: body, identityHtml, today });
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
 }
 
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (c) =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
-}
+// escapeHtml 已下沉到 util.ts（看板/反馈模块共用，避免 index.ts ↔ dashboard.ts 循环 import）
 
 // ── 真实存储大小（只读观测） ──────────────────────────────────
 // 用来回答「D1 到底占了多少 MB」。优先用 SQLite 的真实页占用
@@ -1045,6 +1039,7 @@ async function readStoreSize(env: Env): Promise<{ mb: number | null; source: str
 // ── 健康检查：给监控看闸门用量 ────────────────────────────────
 async function handleHealth(env: Env) {
   const day = new Date().toISOString().slice(0, 10);
+  const dayStart = Math.floor(new Date(day + "T00:00:00Z").getTime() / 1000);
   const g = await readGate(env, day);
   // 阈值统一走解析函数：缺失/非法 → 抛 ConfigError → 顶层 500（响亮），不再静默失效
   const reqLimit = requirePositiveInt(env, "GATE_REQ_DAY");
@@ -1057,6 +1052,20 @@ async function handleHealth(env: Env) {
     `SELECT COUNT(*) AS c FROM events WHERE ts < strftime('%s','now', ?1)`,
   ).bind(`-${retention} days`).first<{ c: number }>();
   const backlogRows = Number(overdue?.c ?? 0);
+  // 今日反馈数（只读观测）。⚠️ feedbacks 表可能还没迁移（先部署代码后建表的窗口期），
+  //    查不到就报 0，绝不让 healthz 挂掉 —— 监控最怕的就是健康检查本身失败。
+  let feedbackToday = 0;
+  let feedbackTotal = 0;
+  try {
+    const r = await env.DB.prepare(
+      `SELECT COUNT(*) AS c, SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END) AS today
+         FROM feedbacks`,
+    ).bind(dayStart).first<{ c: number; today: number | null }>();
+    feedbackTotal = Number(r?.c ?? 0);
+    feedbackToday = Number(r?.today ?? 0);
+  } catch (err) {
+    console.warn("[health] 反馈计数不可用（表可能尚未创建）：", err instanceof Error ? err.message : err);
+  }
   // D1 里的计数是全局精确的（受理路径每请求都写）。
   // pending_dropped 是本 isolate 尚未落库的丢弃数（节流窗口内），仅供参考。
   return json(200, {
@@ -1072,6 +1081,10 @@ async function handleHealth(env: Env) {
     retention_days: retention,
     identity_retention_days: retention,
     identity_fields: ["user_name", "user_email"],
+    // 应用内反馈通道（免用户 API Key）：开关 + 今日/累计条数（只读观测）
+    feedback_enabled: true,
+    feedback_today: feedbackToday,
+    feedback_total: feedbackTotal,
     // 限流配置（注意是 per-isolate，不是全局精确）
     rate_limit_per_min: resolveRateLimit(env),
     rate_limit_scope: "per-isolate",

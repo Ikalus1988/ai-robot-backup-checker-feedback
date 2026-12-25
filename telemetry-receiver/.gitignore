@@ -24,3 +24,6 @@ dumps/
 
 # 测试环境配置（含真实 CF account_id / D1 database_id），不入仓
 wrangler.test.toml
+
+# 临时验证用 Worker 配置（含真实 CF account_id / D1 database_id），不入仓
+wrangler.verify.toml

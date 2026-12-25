@@ -1,5 +1,21 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.14 变更（2026-12-25，应用内反馈直收 + 看板用户明细）**：
+> 新增 `POST /api/feedback` —— **免用户 API Key** 的应用内反馈通道：普通用户不带任何 token 即可提交
+> （带对 `X-Ingest-Key` 同样放行，带**错** key 返 401 便于发现配置错误）；字段校验失败返
+> `400 {"ok":false,"error":…}`，成功返 `201`（新建）/ `200`（同 `feedback_id` 幂等重提）
+> `{"ok":true,"feedback_id":…,"created_at":…,"status":"created","screenshot_count":N}`。
+> 截图最多 3 张、单张 base64 ≤ 750KB、总请求 ≤ 4MB；**单张超限只跳那一张图并记进
+> `screenshot_note`，反馈正文 100% 保留，绝不整条 500**。新表 `feedbacks` / `feedback_screenshots`
+> （迁移 `migrations/2026-12-25-add-feedback.sql`，**幂等**）。
+> 看板升级为三页签：概览 / **用户身份与使用明细**（已登录用户一览 + 最近事件明细带「用户（姓名 / 邮箱）」列）/
+> **用户反馈**（统计卡、列表、详情、状态一键切换、管理员备注、一键复制 Issue Markdown、CSV 导出）。
+> 新增管理 API（看板口令）：`GET /api/feedbacks`、`PATCH /api/feedbacks/:id`、
+> `GET /api/feedbacks/:id/screenshots/:sid`、`GET /api/export/feedbacks`（UTF-8 BOM）。
+> ⚠️ **口令绝不进图片 URL**：看板前端把口令存 sessionStorage，fetch 带 `Authorization: Bearer`，
+> 截图走 fetch→blob→objectURL；`?token=` 只在首屏播种一次随即被 replaceState 抹掉。
+> `/healthz` 新增 `feedback_enabled` / `feedback_today` / `feedback_total`（既有字段不变）。
+
 > **v1.13 变更（2026-12-25，登录身份接收端支持）**：新增 `user_login` 事件，使用事件白名单为 13 项；
 > 已登录客户端在 `payload.data` 携带明文 `user_name` / `user_email`，未登录省略。Worker 独立校验类型、
 > 控制字符与 24/64 Unicode 字符上限，`user_login` 必须至少带姓名或邮箱，非法身份返回 `400 bad_user_identity`。
