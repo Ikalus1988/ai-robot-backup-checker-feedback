@@ -63,6 +63,49 @@ CREATE TABLE IF NOT EXISTS device_version (
   updated_at  INTEGER NOT NULL DEFAULT 0
 );
 
+-- ── 应用内反馈（免用户 API Key，2026-12-25）────────────────────
+-- 一条反馈一行；feedback_id 是客户端生成的幂等键（离线重试不重复入库）。
+CREATE TABLE IF NOT EXISTS feedbacks (
+  feedback_id   TEXT PRIMARY KEY,
+  device_id     TEXT NOT NULL DEFAULT '',
+  kind          TEXT NOT NULL DEFAULT 'question',
+  title         TEXT NOT NULL DEFAULT '',
+  description   TEXT NOT NULL DEFAULT '',
+  contact       TEXT NOT NULL DEFAULT '',
+  reporter      TEXT NOT NULL DEFAULT '',
+  user_name     TEXT NOT NULL DEFAULT '',
+  user_email    TEXT NOT NULL DEFAULT '',
+  app_version   TEXT NOT NULL DEFAULT '',
+  os_info       TEXT NOT NULL DEFAULT '',
+  page          TEXT NOT NULL DEFAULT '',
+  last_error    TEXT NOT NULL DEFAULT '',
+  screenshot_cnt INTEGER NOT NULL DEFAULT 0,
+  screenshot_note TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL DEFAULT 'open',
+  admin_note    TEXT NOT NULL DEFAULT '',
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedbacks_created ON feedbacks(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feedbacks_status ON feedbacks(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feedbacks_kind ON feedbacks(kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feedbacks_email ON feedbacks(user_email);
+
+-- 截图表：元数据永远在 D1，二进制按 storage 决定在 D1(base64) 还是 R2(object_key)。
+CREATE TABLE IF NOT EXISTS feedback_screenshots (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  feedback_id TEXT NOT NULL,
+  name        TEXT NOT NULL DEFAULT '',
+  content_type TEXT NOT NULL DEFAULT 'image/png',
+  data_base64 TEXT NOT NULL DEFAULT '',
+  size_bytes  INTEGER NOT NULL DEFAULT 0,
+  storage     TEXT NOT NULL DEFAULT 'd1',
+  object_key  TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL,
+  FOREIGN KEY (feedback_id) REFERENCES feedbacks(feedback_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_shots_feedback ON feedback_screenshots(feedback_id);
+
 -- ── 已有库的迁移（v3.9 / v3.11）────────────────────────────────
 -- 第一次加上 stale_exe 列时执行过：
 --   ALTER TABLE events ADD COLUMN stale_exe INTEGER NOT NULL DEFAULT 0;
@@ -81,3 +124,6 @@ CREATE TABLE IF NOT EXISTS device_version (
 --   ALTER TABLE events ADD COLUMN user_name TEXT NOT NULL DEFAULT '';
 --   ALTER TABLE events ADD COLUMN user_email TEXT NOT NULL DEFAULT '';
 -- 也可执行 migrations/2026-12-25-add-user-identity.sql；不能只跑本文件的 CREATE TABLE IF NOT EXISTS。
+--
+-- 反馈表迁移（2026-12-25）：migrations/2026-12-25-add-feedback.sql
+--   —— **幂等**（全是 CREATE ... IF NOT EXISTS），可重复执行，不会报错也不会丢数据。

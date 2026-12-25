@@ -8,7 +8,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "check": "tsc --noEmit",
-    "test": "node --experimental-transform-types --test test/identity.test.ts test/worker.test.ts test/migration.test.mjs",
+    "test": "node --experimental-transform-types --test test/identity.test.ts test/worker.test.ts test/feedback.test.ts test/migration.test.mjs test/feedback-migration.test.mjs",
     "db:init:local": "wrangler d1 execute telemetry-db --local --file schema.sql",
     "db:init:remote": "wrangler d1 execute telemetry-db --remote --file schema.sql",
     "db:query:local": "wrangler d1 execute telemetry-db --local --command",

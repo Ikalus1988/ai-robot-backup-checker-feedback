@@ -30,8 +30,11 @@
 | `wrangler.toml` | 部署配置的**公开版**：`cpu_ms` 刹车、每日 cron、D1 绑定、**每日成本闸门阈值**、限流阈值。CF 账号 ID 与 D1 库 ID 是占位符，真实值不入库 |
 | `wrangler.toml.example` | 部署用模板：复制成 `wrangler.local.toml` 后填真实 ID 再部署 |
 | `wrangler.local.toml` | **本地私有部署配置**（不入仓，`.gitignore` 已排除）：真实 `account_id` / `database_id`。部署与本地开发都用 `--config wrangler.local.toml` |
-| `schema.sql` | 4 张表：`events` / `first_seen` / `daily_rollup` / `gate` |
-| `src/index.ts` | 唯一入口：3 个端点 + 1 个 cron，零依赖（无框架、无 zod） |
+| `schema.sql` | 6 张表：`events` / `first_seen` / `daily_rollup` / `gate` / `device_version` / `feedbacks` + `feedback_screenshots` |
+| `src/index.ts` | 入口：上报主链路 + 路由分发 + 看板 + cron，零依赖（无框架、无 zod） |
+| `src/feedback.ts` | 应用内反馈：接收端（免用户 API Key）+ 管理 API + CSV 导出 |
+| `src/dashboard.ts` | 看板渲染（三个页签：概览 / 用户身份与使用明细 / 用户反馈） |
+| `src/util.ts` | 共享工具：HTML 转义、语义化版本比较、常数时间比较、限长读体 |
 | `.dev.vars.example` | 本地 secrets 模板（复制成 `.dev.vars` 后填值，`.dev.vars` 不进仓库） |
 
 ## 端点
@@ -39,6 +42,11 @@
 ```
 POST /api/send      200 收妥 | 204 闸门主动丢弃 | 400 毒报文 | 401 鉴权失败
                     | 413 报文过大 | 429 限流 | 500 服务端配置错误 | 503 服务端故障
+POST /api/feedback  201 收妥 | 200 幂等重提 | 400 报文非法 | 401 带错 key | 429 限流
+GET  /api/feedbacks            反馈列表（看板口令）
+PATCH /api/feedbacks/:id       更新反馈状态/备注（看板口令）
+GET  /api/feedbacks/:id/screenshots/:sid  反馈截图二进制（看板口令）
+GET  /api/export/feedbacks     反馈 CSV 导出（看板口令，UTF-8 BOM）
 GET  /dashboard     看板（Authorization: Bearer <口令>，兼容 ?token=）
 GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置
 ```
@@ -138,6 +146,99 @@ WAF / Bot 规则拦下（计划书 §5.9）——**不是报文非法**，不得
 - 比对用**常数时间**函数（同步实现，不引 `crypto.subtle` 的 await）。
 - **与看板口令分开**：`INGEST_KEY` 只管上报，`DASHBOARD_TOKEN` 只管看板，两个 secret 不复用。
 
+## 应用内反馈（2026-12-25，免用户 API Key）
+
+产品公开分发，普通用户手里**没有也不该有**仓库 token —— 原来的「我要反馈」建不了
+GitLab/GitHub issue。现在改为**客户端直连本服务**上报反馈（文字 + 压缩后的小截图）。
+
+### 接收端 `POST /api/feedback`
+
+```
+POST https://telemetry.misakanet.org/api/feedback
+Content-Type: application/json
+User-Agent: robot-backup-checker-feedback
+X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带上；没有也放行
+```
+
+**鉴权口径（关键：任何普通用户零配置就能提交）**
+
+| 情况 | 结果 |
+|---|---|
+| 带 `X-Ingest-Key` 且与服务端 `INGEST_KEY` 一致 | 放行 |
+| 带 `X-Ingest-Key` 但**明显不对** | **401**（这是配置错误，要让人看见，别静默吞掉） |
+| **没带** `X-Ingest-Key` | 放行 —— 只要 `website` 对、字段合法、不超限、不超速率 |
+| 服务端没配 `INGEST_KEY` 但请求带了 key | **500**（配置错误，响亮失败） |
+
+请求体字段（字段名固定，勿改）：
+
+| 字段 | 必填 | 上限 |
+|---|---|---|
+| `website` | ✅ | 必须为 `robot-backup-checker` |
+| `feedback_id` | 建议 | UUID v4，**幂等键**：离线重试保持不变，重提不会变成两条 |
+| `device_id` | | 64 字符 |
+| `kind` | ✅ | `bug` / `suggestion` / `question` |
+| `title` | ✅ | 80 字 |
+| `description` | ✅ | 4000 字 |
+| `contact` / `reporter` | | 40 / 64 字 |
+| `user_name` / `user_email` | | 24 / 64 字（已登录时的独立字段） |
+| `app_version` / `os_info` / `page` | | 32 / 64 / 64 字 |
+| `last_error` | | 2000 字 |
+| `created_at` | | 客户端时间字符串（服务端另存自己的接收时间用于排序） |
+| `screenshots[]` | | 最多 3 张；单张 base64 ≤ 750KB；总请求 ≤ 4MB |
+
+响应：`201`（新建）/ `200`（同 `feedback_id` 幂等重提）：
+
+```json
+{"ok": true, "feedback_id": "…", "created_at": 1766685000, "status": "created", "screenshot_count": 1}
+```
+
+失败：`400` + `{"ok":false,"error":"…","message":"…"}`（缺 title/description、非法 kind、超长、超过 4MB）、
+`401`、`429`（带 `retry_after`）、`500`（服务端配置错误）。
+
+⚠️ **截图超限只跳那一张图，反馈正文 100% 保留**：单张超过 750KB、base64 不合法、类型不在
+`png/jpeg/webp` 列表里 → 跳过该图并把原因写进 `feedbacks.screenshot_note`，**绝不整条 500 掉**。
+
+### 存储
+
+- `feedbacks`：一条反馈一行（`feedback_id` 主键，状态 `open`/`in_progress`/`resolved`，
+  `admin_note` 是管理员备注）。
+- `feedback_screenshots`：**元数据永远在 D1**（看板靠它列截图、给 `sid`），二进制默认也在 D1
+  （`storage='d1'`，base64 存 `data_base64`；D1 单值上限 2MB，够用）。
+  若给 Worker 绑了 R2（`FEEDBACK_BUCKET`），二进制走 R2（`storage='r2'` + `object_key`），
+  D1 只留元数据。
+
+### 看板「用户反馈」页签与管理 API
+
+看板新增第三个页签「用户反馈」：统计卡（待处理/处理中/已解决/总数/按类型分布）、列表
+（时间、状态、类型、标题、**提交人（姓名 / 邮箱）**、联系人、版本、页面、截图数）、
+详情（完整描述、最近报错、截图预览、状态一键切换、管理员备注、一键「复制为 Issue Markdown」）、CSV 导出。
+
+管理 API（`Authorization: Bearer <DASHBOARD_TOKEN>`，兼容 `?token=`）：
+
+| 端点 | 说明 |
+|---|---|
+| `GET /api/feedbacks?status=&kind=&limit=&offset=` | `{ok:true,total,items:[…]}`（items 含 `screenshots[]` 元数据） |
+| `PATCH /api/feedbacks/:feedback_id` | 更新 `status`（仅 `open`/`in_progress`/`resolved`）与 `admin_note` → `{ok:true,item}` |
+| `GET /api/feedbacks/:feedback_id/screenshots/:sid` | 图片二进制（`Content-Type` 正确、`Cache-Control: private`） |
+| `GET /api/export/feedbacks` | CSV（**UTF-8 BOM**，Excel 不乱码；含提交人、标题、描述、状态、版本、页面、时间） |
+
+⚠️ **口令绝不进图片 URL**：看板前端把口令存 `sessionStorage`，每次 `fetch` 带
+`Authorization: Bearer` 头；截图走 `fetch → blob → objectURL` 展示。
+页面地址栏上的 `?token=` 只在首屏播种一次 `sessionStorage`，随即被 `history.replaceState` 抹掉。
+
+### 限流
+
+- 每 isolate 每分钟 `FEEDBACK_RATE_LIMIT_PER_MIN`（当前 30），超了 **429 + `retry_after`**。
+- 每设备每小时 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（当前 20）；没带 `device_id` 的不计入。
+
+### 迁移
+
+```bash
+npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migrations/2026-12-25-add-feedback.sql
+```
+
+该迁移**幂等**（全是 `CREATE TABLE/INDEX IF NOT EXISTS`），可重复执行；新库直接跑 `schema.sql` 即可。
+
 ## ⚠️ 部署后客户端必须改（否则全部 401）
 
 部署新版本后，**任何不带 `X-Ingest-Key` 头的客户端请求会全部得到 401**。
@@ -170,6 +271,8 @@ WAF / Bot 规则拦下（计划书 §5.9）——**不是报文非法**，不得
 | `backlog_limit_rows` / `backlog_limit_source` | 存储闸门阈值（行数）及其来源（`config`/`legacy`/`default`） |
 | `backlog_rows` | 当前**超期未清**的行数（存储闸门的真实判据） |
 | `store_mb` / `store_mb_source` | 库占用（MB）与来源（`page_count`/`estimated`/`unavailable`） |
+| `feedback_enabled` | 应用内反馈通道是否开启（当前恒为 `true`） |
+| `feedback_today` / `feedback_total` | 今日 / 累计反馈条数（只读观测；表还没迁移时报 0，不让 healthz 挂掉） |
 
 ⚠️ **`store_limit_mb` 字段已移除** —— 它回显的是一个**从来没生效过**的「MB 预算」
 （旧的 `GATE_STORE_MAX_MB` 从未被代码用来判过），留着只会让运维以为有存储预算在把关。

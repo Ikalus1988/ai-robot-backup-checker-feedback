@@ -77,6 +77,12 @@ RETENTION_DAYS = "90"
 #    （Worker 会退回默认口径并在 /healthz 里显示 raw）。
 VERSION_DIMENSION_MODE = "by_device_max"
 
+# 应用内反馈通道（免用户 API Key）的限流：
+#   FEEDBACK_RATE_LIMIT_PER_MIN  每 isolate 每分钟放行多少条反馈请求（超了返 429 + Retry-After）
+#   FEEDBACK_DEVICE_LIMIT_PER_HOUR 每台设备每小时放行多少条反馈（没带 device_id 的不计入）
+FEEDBACK_RATE_LIMIT_PER_MIN = "30"
+FEEDBACK_DEVICE_LIMIT_PER_HOUR = "20"
+
 [observability]
 enabled = true
 

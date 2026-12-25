@@ -1,0 +1,742 @@
+/**
+ * 应用内反馈（免用户 API Key 的直收通道）
+ *
+ * 背景：产品是公开分发的 Tauri 桌面应用，用户手里**没有也不该有**仓库 token，
+ * 所以「我要反馈」没法走 GitLab/GitHub issue。本模块提供一条零配置通道：
+ * 客户端直接 POST /api/feedback，服务端入库，看板里看。
+ *
+ * 三条必须守住的口径：
+ *   1. **普通用户零配置就能提交**：没带 X-Ingest-Key 时，只要 website 对、字段合法、
+ *      不超限、不超速率，就放行 —— 绝不能因为「缺用户 token」把反馈挡在门外。
+ *      带了对的 X-Ingest-Key 走同一条路（客户端本机有 telemetry.json 时会带）；
+ *      带了个**错的** key → 401（那是配置错误，要让人看见，别静默吞掉）。
+ *   2. **反馈文本 100% 不丢**：截图超限/格式不认识，只跳过**那一张图**并留备注，
+ *      绝不因为截图问题整条反馈 500 掉。
+ *   3. **幂等**：客户端离线重试会用同一个 feedback_id，重提不能变成两条反馈。
+ *
+ * 存储：截图默认落 D1（D1 单值上限 2MB，见 Cloudflare D1 Limits），单张 base64
+ * ≤ 750KB 校验；若将来给 Worker 绑了 R2（env.FEEDBACK_BUCKET），优先走 R2。
+ */
+
+import {
+  json,
+  charLength,
+  clampChars,
+  timingSafeEqual,
+  readBodyLimited,
+} from "./util.ts";
+
+export interface FeedbackEnv {
+  DB: D1Database;
+  /** 上报端共享密钥（CF secret）。可选：没配时，带错 key 的请求一律 401。 */
+  INGEST_KEY?: string;
+  /** 看板口令（管理 API 用）。 */
+  DASHBOARD_TOKEN: string;
+  /** 本环境接受的 website（生产 = robot-backup-checker）。 */
+  WEBSITE_ID: string;
+  /** 每 isolate 每分钟允许的反馈请求数（令牌桶容量）。 */
+  FEEDBACK_RATE_LIMIT_PER_MIN?: string;
+  /** 每台设备每小时允许的反馈请求数。 */
+  FEEDBACK_DEVICE_LIMIT_PER_HOUR?: string;
+  /** 可选：R2 bucket（存截图）。绑了就优先用它，否则落 D1。 */
+  FEEDBACK_BUCKET?: R2Bucket;
+}
+
+// ── 契约常量（客户端已按这些上限实现，服务端再兜一遍）──────────
+const MAX_BODY = 4 * 1024 * 1024;        // 4MB：契约「总请求 ≤ 4MB」
+const MAX_SHOTS = 3;                     // 契约「最多 3 张」
+const MAX_SHOT_BASE64 = 750_000;         // 契约「单张 ≤ 750KB base64」（D1 单值上限 2MB，留足余量）
+const KIND_ENUM = ["bug", "suggestion", "question"] as const;
+const STATUS_ENUM = ["open", "in_progress", "resolved"] as const;
+const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
+
+/** 各字段的码点上限。契约给的「≤ N 字」按 Unicode 码点算（中文一字一码点）。 */
+const FIELD_LIMIT = {
+  title: 80,
+  description: 4000,
+  contact: 40,
+  reporter: 64,
+  user_name: 24,
+  user_email: 64,
+  app_version: 32,
+  os_info: 64,
+  page: 64,
+  last_error: 2000,
+  device_id: 64,
+} as const;
+
+const DEFAULT_FEEDBACK_RATE_PER_MIN = 30;
+const DEFAULT_FEEDBACK_DEVICE_PER_HOUR = 20;
+
+// ── 限流（与遥测上报各自的桶，互不影响）────────────────────────
+interface TokenBucket { tokens: number; last: number }
+const feedbackBucket: TokenBucket = { tokens: 0, last: 0 };
+const RATE_WINDOW_MS = 60_000;
+
+function takeFeedbackToken(cap: number): { ok: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  if (feedbackBucket.last === 0) {
+    feedbackBucket.last = now;
+    feedbackBucket.tokens = cap;
+  }
+  const elapsed = now - feedbackBucket.last;
+  feedbackBucket.tokens = Math.min(cap, feedbackBucket.tokens + (elapsed / RATE_WINDOW_MS) * cap);
+  feedbackBucket.last = now;
+  if (feedbackBucket.tokens >= 1) {
+    feedbackBucket.tokens -= 1;
+    return { ok: true, retryAfterSec: 0 };
+  }
+  const deficit = 1 - feedbackBucket.tokens;
+  const sec = Math.max(1, Math.ceil((deficit / cap) * (RATE_WINDOW_MS / 1000)));
+  return { ok: false, retryAfterSec: sec };
+}
+
+const DEVICE_WINDOW_MS = 3_600_000;
+const DEVICE_MAP_MAX = 2000;
+const deviceBuckets = new Map<string, { windowStart: number; count: number }>();
+
+function takeDeviceToken(deviceId: string, limit: number): { ok: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const windowStart = Math.floor(now / DEVICE_WINDOW_MS) * DEVICE_WINDOW_MS;
+  let b = deviceBuckets.get(deviceId);
+  if (!b || b.windowStart !== windowStart) {
+    if (deviceBuckets.size >= DEVICE_MAP_MAX) deviceBuckets.clear();
+    b = { windowStart, count: 0 };
+    deviceBuckets.set(deviceId, b);
+  }
+  b.count += 1;
+  if (b.count > limit) {
+    const remainMs = windowStart + DEVICE_WINDOW_MS - now;
+    return { ok: false, retryAfterSec: Math.max(1, Math.ceil(remainMs / 1000)) };
+  }
+  return { ok: true, retryAfterSec: 0 };
+}
+
+function resolveLimit(raw: string | undefined, name: string, fallback: number): number {
+  if (raw === undefined || raw === null || raw === "") {
+    console.warn(`[feedback] ${name} 未配置 → 使用默认 ${fallback}`);
+    return fallback;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    console.warn(`[feedback] ${name} 的值非法 → 使用默认 ${fallback}`);
+    return fallback;
+  }
+  return n;
+}
+
+// ── 字段清洗 ─────────────────────────────────────────────────
+/** 控制字符一律剔除（姓名/邮箱/标题里的换行会毁掉表格与 CSV）。 */
+function cleanText(value: unknown, max: number): { ok: true; value: string } | { ok: false; error: string } {
+  if (value === undefined || value === null) return { ok: true, value: "" };
+  if (typeof value !== "string") return { ok: false, error: "字段类型非法" };
+  const stripped = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+  const trimmed = stripped.trim();
+  const clamped = clampChars(trimmed, max);
+  if (clamped === null) return { ok: false, error: `字段长度超限（上限 ${max} 字）` };
+  return { ok: true, value: clamped };
+}
+
+const FEEDBACK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export interface FeedbackInput {
+  feedback_id: string;
+  device_id: string;
+  kind: string;
+  title: string;
+  description: string;
+  contact: string;
+  reporter: string;
+  user_name: string;
+  user_email: string;
+  app_version: string;
+  os_info: string;
+  page: string;
+  last_error: string;
+  created_at_client: string;
+  screenshots: Array<{ name: string; content_type: string; data_base64: string; size_bytes: number }>;
+  /** 被跳过的截图及原因（截图有问题时，反馈正文照样入库，只是图少了几张）。 */
+  screenshot_notes: string[];
+}
+
+/** 校验请求体。返回 ok:false 时 error 是给用户看的中文原因。 */
+export function validateFeedback(body: unknown, websiteIds: string[]): {
+  ok: true;
+  value: FeedbackInput;
+} | { ok: false; error: string } {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, error: "请求体必须是 JSON 对象" };
+  }
+  const b = body as Record<string, unknown>;
+
+  const website = typeof b.website === "string" ? b.website.trim() : "";
+  if (!websiteIds.includes(website)) {
+    return { ok: false, error: "website 不匹配" };
+  }
+
+  const kind = typeof b.kind === "string" ? b.kind.trim() : "";
+  if (!KIND_ENUM.includes(kind as (typeof KIND_ENUM)[number])) {
+    return { ok: false, error: "kind 必须是 bug / suggestion / question 之一" };
+  }
+
+  const title = cleanText(b.title, FIELD_LIMIT.title);
+  if (!title.ok) return { ok: false, error: "title 非法：" + title.error };
+  if (!title.value) return { ok: false, error: "title 不能为空" };
+
+  const description = cleanText(b.description, FIELD_LIMIT.description);
+  if (!description.ok) return { ok: false, error: "description 非法：" + description.error };
+  if (!description.value) return { ok: false, error: "description 不能为空" };
+
+  const pick = (key: keyof typeof FIELD_LIMIT, raw: unknown): string | null => {
+    const r = cleanText(raw, FIELD_LIMIT[key]);
+    return r.ok ? r.value : null;
+  };
+
+  const device_id = pick("device_id", b.device_id);
+  const contact = pick("contact", b.contact);
+  const reporter = pick("reporter", b.reporter);
+  const user_name = pick("user_name", b.user_name);
+  const user_email = pick("user_email", b.user_email);
+  const app_version = pick("app_version", b.app_version);
+  const os_info = pick("os_info", b.os_info);
+  const page = pick("page", b.page);
+  const last_error = pick("last_error", b.last_error);
+  if (device_id === null || contact === null || reporter === null || user_name === null ||
+      user_email === null || app_version === null || os_info === null || page === null ||
+      last_error === null) {
+    return { ok: false, error: "存在超长或非法的可选字段" };
+  }
+
+  // feedback_id：客户端生成、离线重试保持不变 → 幂等键。
+  // 缺失或形态不像 id 时由服务端补一个（不至于让整条反馈失败）。
+  let feedback_id = typeof b.feedback_id === "string" ? b.feedback_id.trim() : "";
+  if (!FEEDBACK_ID_RE.test(feedback_id)) feedback_id = crypto.randomUUID();
+
+  // 截图：逐张校验。**不合法的只跳过那一张**，反馈正文照收。
+  const notes: string[] = [];
+  const shots: FeedbackInput["screenshots"] = [];
+  const rawShots = Array.isArray(b.screenshots) ? b.screenshots : [];
+  if (rawShots.length > MAX_SHOTS) {
+    notes.push(`客户端带了 ${rawShots.length} 张截图，超过 ${MAX_SHOTS} 张上限，只保留前 ${MAX_SHOTS} 张`);
+  }
+  for (const shot of rawShots.slice(0, MAX_SHOTS)) {
+    const s = shot as Record<string, unknown>;
+    const name = cleanText(s.name, 120);
+    const contentType = cleanText(s.content_type, 64);
+    const data = typeof s.data_base64 === "string" ? s.data_base64.trim() : "";
+    if (!name.ok || !contentType.ok) {
+      notes.push("一张截图的文件名或类型非法，已跳过");
+      continue;
+    }
+    if (!data) {
+      notes.push(`截图 ${name.value || "(未命名)"} 内容为空，已跳过`);
+      continue;
+    }
+    if (data.length > MAX_SHOT_BASE64) {
+      notes.push(`截图 ${name.value || "(未命名)"} 超过单张 ${Math.floor(MAX_SHOT_BASE64 / 1024)}KB 上限，已跳过（反馈正文已保留）`);
+      continue;
+    }
+    if (data.length % 4 !== 0 || !B64_RE.test(data)) {
+      notes.push(`截图 ${name.value || "(未命名)"} 不是合法的 base64，已跳过（反馈正文已保留）`);
+      continue;
+    }
+    const ct = contentType.value || "image/png";
+    if (!ALLOWED_IMAGE_TYPES.includes(ct)) {
+      notes.push(`截图 ${name.value || "(未命名)"} 的类型 ${ct} 不在允许列表（png/jpeg/webp），已跳过`);
+      continue;
+    }
+    const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+    shots.push({
+      name: name.value,
+      content_type: ct,
+      data_base64: data,
+      size_bytes: (data.length / 4) * 3 - pad,
+    });
+  }
+
+  return {
+    ok: true,
+    value: {
+      feedback_id,
+      device_id,
+      kind,
+      title: title.value,
+      description: description.value,
+      contact,
+      reporter,
+      user_name,
+      user_email,
+      app_version,
+      os_info,
+      page,
+      last_error,
+      created_at_client: typeof b.created_at === "string" ? b.created_at.slice(0, 64) : "",
+      screenshots: shots,
+      screenshot_notes: notes,
+    },
+  };
+}
+
+// ── 存储 ─────────────────────────────────────────────────────
+export interface FeedbackRow {
+  feedback_id: string;
+  device_id: string;
+  kind: string;
+  title: string;
+  description: string;
+  contact: string;
+  reporter: string;
+  user_name: string;
+  user_email: string;
+  app_version: string;
+  os_info: string;
+  page: string;
+  last_error: string;
+  screenshot_cnt: number;
+  screenshot_note: string;
+  status: string;
+  admin_note: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface FeedbackItem extends FeedbackRow {
+  screenshots: Array<{ sid: number; name: string; content_type: string; size_bytes: number }>;
+}
+
+const FEEDBACK_COLUMNS =
+  "feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, " +
+  "app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note, " +
+  "created_at, updated_at";
+
+async function loadScreenshotMeta(env: FeedbackEnv, feedbackIds: string[]) {
+  const map = new Map<string, Array<{ sid: number; name: string; content_type: string; size_bytes: number }>>();
+  if (feedbackIds.length === 0) return map;
+  const placeholders = feedbackIds.map((_, i) => `?${i + 1}`).join(",");
+  const r = await env.DB.prepare(
+    `SELECT id, feedback_id, name, content_type, size_bytes FROM feedback_screenshots
+      WHERE feedback_id IN (${placeholders}) ORDER BY id`,
+  ).bind(...feedbackIds).all<{
+    id: number; feedback_id: string; name: string; content_type: string; size_bytes: number;
+  }>();
+  for (const row of r.results ?? []) {
+    const list = map.get(row.feedback_id) ?? [];
+    list.push({ sid: row.id, name: row.name, content_type: row.content_type, size_bytes: row.size_bytes });
+    map.set(row.feedback_id, list);
+  }
+  return map;
+}
+
+async function withScreenshots(env: FeedbackEnv, rows: FeedbackRow[]): Promise<FeedbackItem[]> {
+  const meta = await loadScreenshotMeta(env, rows.map((r) => r.feedback_id));
+  return rows.map((r) => ({ ...r, screenshots: meta.get(r.feedback_id) ?? [] }));
+}
+
+/**
+ * 写截图。**元数据永远落 D1**（看板要靠它列截图、给 sid），二进制按 storage 列决定在哪：
+ *   storage='r2' → 对象在 R2（object_key 指向），D1 只留元数据
+ *   storage='d1' → base64 直接存在 D1 的 data_base64 里（无 R2 绑定时的默认路径）
+ *
+ * ⚠️ R2 写失败**不能**让整条反馈失败：那张图跳过，其余照存，失败原因记进备注。
+ */
+async function storeScreenshots(env: FeedbackEnv, input: FeedbackInput, createdAt: number): Promise<number> {
+  if (input.screenshots.length === 0) return 0;
+  const stmts: D1PreparedStatement[] = [];
+  let stored = 0;
+
+  for (let i = 0; i < input.screenshots.length; i++) {
+    const shot = input.screenshots[i];
+    let storage = "d1";
+    let objectKey = "";
+    let payload = shot.data_base64;
+
+    if (env.FEEDBACK_BUCKET) {
+      objectKey = `feedback/${input.feedback_id}/${i + 1}-${shot.name || "shot.png"}`;
+      try {
+        await env.FEEDBACK_BUCKET.put(objectKey, shot.data_base64, {
+          httpMetadata: { contentType: shot.content_type },
+        });
+        storage = "r2";
+        payload = "";
+      } catch (err) {
+        console.error("[feedback] R2 写截图失败（该图改存 D1）：", err);
+        storage = "d1";
+        objectKey = "";
+        payload = shot.data_base64;
+      }
+    }
+
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO feedback_screenshots
+           (feedback_id, name, content_type, data_base64, size_bytes, storage, object_key, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)`,
+      ).bind(
+        input.feedback_id, shot.name, shot.content_type, payload, shot.size_bytes,
+        storage, objectKey, createdAt,
+      ),
+    );
+    stored++;
+  }
+
+  await env.DB.batch(stmts);
+  return stored;
+}
+
+// ── POST /api/feedback ───────────────────────────────────────
+export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promise<Response> {
+  // 1) 鉴权：**只有带了 key 才校验**；没带 key 的普通用户必须能提交。
+  const provided = req.headers.get("x-ingest-key");
+  if (provided !== null) {
+    if (!env.INGEST_KEY) {
+      console.error("[feedback] 服务端未配置 INGEST_KEY，客户端却带了 key → 拒绝（配置错误）");
+      return json(500, {
+        ok: false,
+        error: "misconfigured",
+        message: "服务端未配置 INGEST_KEY。带 key 的请求无法校验，请联系部署方；不带 key 的普通反馈不受影响。",
+      });
+    }
+    if (!timingSafeEqual(provided, env.INGEST_KEY)) {
+      console.warn("[feedback] X-Ingest-Key 不匹配 → 401");
+      return json(401, {
+        ok: false,
+        error: "unauthorized",
+        message: "X-Ingest-Key 不正确。这是本机配置问题（telemetry.json 里的 ingest_key 与服务端不一致），请修好再试。",
+      });
+    }
+  }
+
+  // 2) 限流（先于读体：洪峰期连 body 都不读）
+  const perMin = resolveLimit(env.FEEDBACK_RATE_LIMIT_PER_MIN, "FEEDBACK_RATE_LIMIT_PER_MIN", DEFAULT_FEEDBACK_RATE_PER_MIN);
+  const token = takeFeedbackToken(perMin);
+  if (!token.ok) {
+    return json(429, {
+      ok: false,
+      error: "rate_limited",
+      message: "反馈提交过于频繁，请稍后再试。",
+      retry_after: token.retryAfterSec,
+    });
+  }
+
+  // 3) 请求体上限（契约 4MB）
+  const read = await readBodyLimited(req, MAX_BODY);
+  if (!read.ok) {
+    return json(400, {
+      ok: false,
+      error: "too_large",
+      message: `请求体超过 ${Math.floor(MAX_BODY / 1024 / 1024)}MB 上限（含截图）。请减少截图张数或压缩后再提交。`,
+    });
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(read.text);
+  } catch {
+    return json(400, { ok: false, error: "bad_json", message: "请求体不是合法 JSON。" });
+  }
+
+  // 4) 字段校验
+  const websiteIds = Array.from(new Set([env.WEBSITE_ID, "robot-backup-checker"]));
+  const checked = validateFeedback(parsed, websiteIds);
+  if (!checked.ok) {
+    return json(400, { ok: false, error: "invalid", message: checked.error });
+  }
+  const input = checked.value;
+
+  // 5) 单设备限流（有 device_id 才算；没带就只受上面那个每分钟桶约束）
+  if (input.device_id) {
+    const perHour = resolveLimit(
+      env.FEEDBACK_DEVICE_LIMIT_PER_HOUR,
+      "FEEDBACK_DEVICE_LIMIT_PER_HOUR",
+      DEFAULT_FEEDBACK_DEVICE_PER_HOUR,
+    );
+    const dev = takeDeviceToken(input.device_id, perHour);
+    if (!dev.ok) {
+      return json(429, {
+        ok: false,
+        error: "rate_limited",
+        message: "该设备提交反馈过于频繁，请稍后再试。",
+        retry_after: dev.retryAfterSec,
+      });
+    }
+  }
+
+  // 6) 入库（幂等：feedback_id 冲突 → 不新建、不重复写截图）
+  const now = Math.floor(Date.now() / 1000);
+  const note = input.screenshot_notes.join("；");
+  // 先按「计划入库的截图张数」写主表（校验后已知的张数），
+  // 真正写完截图后若与实际不符再回填 —— 正常路径一次写入都不用多写。
+  const plannedShots = input.screenshots.length;
+  const inserted = await env.DB.prepare(
+    `INSERT INTO feedbacks
+       (feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email,
+        app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note,
+        created_at, updated_at)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'open','',?16,?16)
+     ON CONFLICT(feedback_id) DO NOTHING`,
+  ).bind(
+    input.feedback_id,
+    input.device_id,
+    input.kind,
+    input.title,
+    input.description,
+    input.contact,
+    input.reporter,
+    input.user_name,
+    input.user_email,
+    input.app_version,
+    input.os_info,
+    input.page,
+    input.last_error,
+    plannedShots,
+    note,
+    now,
+  ).run();
+
+  const created = (inserted.meta?.changes ?? 0) > 0;
+  let screenshotCount = 0;
+  if (created) {
+    try {
+      screenshotCount = await storeScreenshots(env, input, now);
+    } catch (err) {
+      // ⚠️ 截图写失败**不能**让整条反馈失败（契约：反馈正文 100% 不丢）
+      console.error("[feedback] 截图写入失败（反馈正文已入库）：", err);
+      screenshotCount = 0;
+    }
+    if (screenshotCount !== plannedShots) {
+      await env.DB.prepare(
+        `UPDATE feedbacks SET screenshot_cnt=?2, updated_at=?3 WHERE feedback_id=?1`,
+      ).bind(input.feedback_id, screenshotCount, Math.floor(Date.now() / 1000)).run();
+    }
+  } else {
+    // 重提（幂等）：回读已有记录，回报原有截图数
+    const row = await env.DB.prepare(
+      `SELECT screenshot_cnt, created_at FROM feedbacks WHERE feedback_id=?1`,
+    ).bind(input.feedback_id).first<{ screenshot_cnt: number; created_at: number }>();
+    screenshotCount = Number(row?.screenshot_cnt ?? 0);
+  }
+
+  const createdAt = created
+    ? now
+    : Number(
+        (await env.DB.prepare(`SELECT created_at FROM feedbacks WHERE feedback_id=?1`)
+          .bind(input.feedback_id).first<{ created_at: number }>())?.created_at ?? now,
+      );
+
+  return json(created ? 201 : 200, {
+    ok: true,
+    feedback_id: input.feedback_id,
+    created_at: createdAt,
+    status: "created",
+    screenshot_count: screenshotCount,
+  });
+}
+
+// ── 管理 API（都需看板口令）──────────────────────────────────
+export async function handleFeedbackList(req: Request, url: URL, env: FeedbackEnv): Promise<Response> {
+  const status = url.searchParams.get("status");
+  const kind = url.searchParams.get("kind");
+  const limitRaw = Number(url.searchParams.get("limit") ?? "50");
+  const offsetRaw = Number(url.searchParams.get("offset") ?? "0");
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 200) : 50;
+  const offset = Number.isFinite(offsetRaw) ? Math.max(Math.trunc(offsetRaw), 0) : 0;
+
+  const where: string[] = [];
+  const binds: unknown[] = [];
+  if (status) {
+    binds.push(status);
+    where.push(`status = ?${binds.length}`);
+  }
+  if (kind) {
+    binds.push(kind);
+    where.push(`kind = ?${binds.length}`);
+  }
+  const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+
+  const totalRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS c FROM feedbacks ${clause}`,
+  ).bind(...binds).first<{ c: number }>();
+  const total = Number(totalRow?.c ?? 0);
+
+  binds.push(limit, offset);
+  const rows = await env.DB.prepare(
+    `SELECT ${FEEDBACK_COLUMNS} FROM feedbacks ${clause}
+      ORDER BY created_at DESC, feedback_id DESC LIMIT ?${binds.length - 1} OFFSET ?${binds.length}`,
+  ).bind(...binds).all<FeedbackRow>();
+
+  const items = await withScreenshots(env, rows.results ?? []);
+  return json(200, { ok: true, total, items });
+}
+
+export async function handleFeedbackPatch(
+  req: Request,
+  env: FeedbackEnv,
+  feedbackId: string,
+): Promise<Response> {
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return json(400, { ok: false, error: "bad_json", message: "请求体不是合法 JSON。" });
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json(400, { ok: false, error: "bad_json", message: "请求体必须是 JSON 对象。" });
+  }
+  const b = body as Record<string, unknown>;
+
+  const updates: string[] = [];
+  const binds: unknown[] = [feedbackId];
+  if (b.status !== undefined) {
+    const st = typeof b.status === "string" ? b.status.trim() : "";
+    if (!STATUS_ENUM.includes(st as (typeof STATUS_ENUM)[number])) {
+      return json(400, {
+        ok: false,
+        error: "invalid_status",
+        message: `status 只能是 ${STATUS_ENUM.join(" / ")}。`,
+      });
+    }
+    binds.push(st);
+    updates.push(`status = ?${binds.length}`);
+  }
+  if (b.admin_note !== undefined) {
+    const note = cleanText(b.admin_note, 4000);
+    if (!note.ok) {
+      return json(400, { ok: false, error: "invalid_admin_note", message: "管理员备注非法：" + note.error });
+    }
+    binds.push(note.value);
+    updates.push(`admin_note = ?${binds.length}`);
+  }
+  if (updates.length === 0) {
+    return json(400, { ok: false, error: "nothing_to_update", message: "请至少提供 status 或 admin_note。" });
+  }
+  binds.push(Math.floor(Date.now() / 1000));
+  updates.push(`updated_at = ?${binds.length}`);
+
+  const res = await env.DB.prepare(
+    `UPDATE feedbacks SET ${updates.join(", ")} WHERE feedback_id = ?1`,
+  ).bind(...binds).run();
+  if ((res.meta?.changes ?? 0) === 0) {
+    return json(404, { ok: false, error: "not_found", message: "找不到这条反馈。" });
+  }
+  const row = await env.DB.prepare(
+    `SELECT ${FEEDBACK_COLUMNS} FROM feedbacks WHERE feedback_id = ?1`,
+  ).bind(feedbackId).first<FeedbackRow>();
+  const items = await withScreenshots(env, row ? [row] : []);
+  return json(200, { ok: true, item: items[0] ?? null });
+}
+
+export async function handleFeedbackScreenshot(
+  env: FeedbackEnv,
+  feedbackId: string,
+  sidRaw: string,
+): Promise<Response> {
+  const sid = Number(sidRaw);
+  if (!Number.isInteger(sid) || sid <= 0) {
+    return json(400, { ok: false, error: "bad_sid", message: "截图 id 非法。" });
+  }
+  const row = await env.DB.prepare(
+    `SELECT id, feedback_id, name, content_type, data_base64, size_bytes, storage, object_key
+       FROM feedback_screenshots WHERE id = ?1 AND feedback_id = ?2`,
+  ).bind(sid, feedbackId).first<{
+    id: number; feedback_id: string; name: string; content_type: string;
+    data_base64: string; size_bytes: number; storage: string; object_key: string;
+  }>();
+  if (!row) {
+    return json(404, { ok: false, error: "not_found", message: "找不到这张截图。" });
+  }
+
+  let bytes: Uint8Array;
+  if (row.storage === "r2" && env.FEEDBACK_BUCKET) {
+    const obj = await env.FEEDBACK_BUCKET.get(row.object_key);
+    if (!obj) return json(404, { ok: false, error: "not_found", message: "找不到这张截图。" });
+    bytes = new Uint8Array(await obj.arrayBuffer());
+  } else {
+    try {
+      const bin = atob(row.data_base64);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } catch {
+      return json(500, { ok: false, error: "decode_failed", message: "截图内容解码失败。" });
+    }
+  }
+
+  return new Response(bytes as unknown as BodyInit, {
+    headers: {
+      "content-type": row.content_type || "image/png",
+      // ⚠️ private：截图含用户界面，**不能**被中间 CDN 缓存共享
+      "cache-control": "private, max-age=300",
+      "content-disposition": `inline; filename="${(row.name || "shot.png").replace(/[^\w.\-]/g, "_")}"`,
+    },
+  });
+}
+
+// ── CSV 导出 ─────────────────────────────────────────────────
+function csvCell(value: unknown): string {
+  const s = value === null || value === undefined ? "" : String(value);
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+export async function handleFeedbackExport(req: Request, env: FeedbackEnv): Promise<Response> {
+  const rows = await env.DB.prepare(
+    `SELECT ${FEEDBACK_COLUMNS} FROM feedbacks ORDER BY created_at DESC`,
+  ).all<FeedbackRow>();
+
+  const header = [
+    "反馈ID", "类型", "状态", "标题", "提交人姓名", "提交人邮箱", "联系人",
+    "应用版本", "系统", "页面", "截图数", "创建时间", "更新时间", "描述", "最近报错", "管理员备注", "设备ID",
+  ];
+  const lines = [header.map(csvCell).join(",")];
+  for (const r of rows.results ?? []) {
+    lines.push([
+      r.feedback_id, r.kind, r.status, r.title, r.user_name, r.user_email, r.contact,
+      r.app_version, r.os_info, r.page, r.screenshot_cnt,
+      new Date(r.created_at * 1000).toISOString(),
+      new Date(r.updated_at * 1000).toISOString(),
+      r.description, r.last_error, r.admin_note, r.device_id,
+    ].map(csvCell).join(","));
+  }
+
+  // ⚠️ 必须带 UTF-8 BOM：Excel 不认无 BOM 的 UTF-8，中文会变乱码
+  const csv = "\uFEFF" + lines.join("\r\n") + "\r\n";
+  const stamp = new Date().toISOString().slice(0, 10);
+  return new Response(csv, {
+    headers: {
+      "content-type": "text/csv; charset=utf-8",
+      "content-disposition": `attachment; filename="feedbacks-${stamp}.csv"`,
+      "cache-control": "private, no-store",
+    },
+  });
+}
+
+/** 看板「用户一览」用：按邮箱（小写优先）聚合反馈数。 */
+export async function feedbackCountsByEmail(env: FeedbackEnv): Promise<Map<string, number>> {
+  const map = new Map<string, number>();
+  try {
+    const r = await env.DB.prepare(
+      `SELECT lower(user_email) AS ek, COUNT(*) AS c FROM feedbacks
+        WHERE user_email <> '' GROUP BY lower(user_email)`,
+    ).all<{ ek: string; c: number }>();
+    for (const row of r.results ?? []) map.set(row.ek, Number(row.c));
+  } catch (err) {
+    // ⚠️ feedbacks 表可能还没迁移（先部署代码后建表的窗口期）——
+    //    这时看板不能整个挂掉，退化成「反馈数 0」即可。
+    console.error("[feedback] 反馈数统计失败（表可能尚未创建）：", err instanceof Error ? err.message : err);
+  }
+  return map;
+}
+
+/** 看板「用户一览」用：按姓名（小写）聚合反馈数（没填邮箱的用户靠它关联）。 */
+export async function feedbackCountsByName(env: FeedbackEnv): Promise<Map<string, number>> {
+  const map = new Map<string, number>();
+  try {
+    const r = await env.DB.prepare(
+      `SELECT lower(user_name) AS nk, COUNT(*) AS c FROM feedbacks
+        WHERE user_name <> '' GROUP BY lower(user_name)`,
+    ).all<{ nk: string; c: number }>();
+    for (const row of r.results ?? []) map.set(row.nk, Number(row.c));
+  } catch (err) {
+    console.error("[feedback] 反馈数统计失败（表可能尚未创建）：", err instanceof Error ? err.message : err);
+  }
+  return map;
+}
