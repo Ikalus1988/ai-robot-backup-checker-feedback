@@ -10,6 +10,15 @@
 > 每次 `POST /api/send` 必须带头 `X-Ingest-Key`。§4 响应语义表补齐 **401 / 413 / 429 三行**，
 > 附录 A 补 `ingest_key` 字段，并写死**上线顺序：先发客户端 → 再部署服务端**。
 > 客户端侧已按此实现并回执（issue #2）；§5.5 的校验清单与实现对齐（UUID、报文体上限、限流口径）。
+> **v3.16 · 2026-12-25**（登录身份接收端支持，用户选择方案 B）：
+> 使用事件新增 `user_login`（共 13 项）；已登录客户端随事件携带 `data.user_name` / `data.user_email`
+> 明文独立字段，未登录省略。Worker 独立校验类型、控制字符与 24/64 Unicode 字符上限，
+> `user_login` 必须至少带姓名或邮箱；身份写入 `events` 的同名列，不复用 ASCII `tag`。
+> 看板新增 `user_login` 登录事件数，以及 `user_name` / `user_email` 按身份的去重设备数。
+> 现有库部署前必须执行 `migrations/2026-12-25-add-user-identity.sql`；**先迁移 D1、再部署 Worker、
+> 最后发新客户端**，否则 `user_login` 会被旧 Worker 以 `bad_name` 丢弃。明细仍按现有 90 天保留期清理，
+> 因此明文身份也会随 events 保留 90 天；此范围已明确写入隐私口径。
+
 > **v3.15 · 2026-11-19**（**回归基线刷新** + 限流实测 + 看板口径标注 + 测试库 schema 补齐）：
 > 把 2026-10-28 那份 17 用例矩阵（issue #1）按**现行契约**在生产环境重跑：**22/22 PASS**（含新增的
 > 401 fail-closed、错 key 401、`stale_exe` / `version_below_max` 语义、闸门计数增量核对）。
@@ -169,6 +178,7 @@
 | **v3.13** | **版本维度归并已激活**（#6/#9 收口）：`VERSION_DIMENSION_MODE=by_device_max`（Worker `9d8a6b0b`），版本维度改按「每设备归到其最新已知版本」并同步重算历史天；`/healthz` 新增 `version_dimension_mode` 便于运行时确认口径。⚠️ 口径固有代价：设备升级会回溯改写 8 天窗口内的历史归属；回滚 = 改回 `raw` + 一次 deploy |
 | **v3.14** | **验收轮通过，双标记闭环**（测试库 3 条 / 生产库零变化 ✅）；**测试端点加自定义域** `rbc-telemetry-test.misakanet.org`（workers.dev 保留，因客户端企业网有 workers.dev IP 被掐）；新增流程约定：**改 schema/代码 ⇒ 生产与测试环境同步迁移/部署** |
 | **v3.15** | **回归基线刷新**：10-28 那份 17 用例矩阵按现行契约重跑，**生产 22/22 PASS**；**两条限流路径实测通过**（本地单 isolate：速率第 124 个、单设备第 61 个起 429）；**看板页脚加 version 维度回溯标注**（生产 Worker `498cb9e6`）；**测试库 schema 补齐**；`device_version` 无清理规则（待办，只写不读、影响为零） |
+| **v3.16** | **登录身份接收端支持**：`user_login` + `user_name/user_email` 独立明文字段、24/64 字符上限、中文保留、D1 迁移与看板身份指标；部署顺序改为**先迁移 D1 → 再 Worker → 最后客户端** |
 
 ---
 
@@ -193,9 +203,9 @@
 ## 1. 背景与目标
 
 **现状**：软件端统计能力已全部内建（v6.22.x 就在）——
-- 匿名 `device_id`（UUID v4，本机生成，不含任何身份信息）
+- 匿名 `device_id`（UUID v4，本机生成，不含硬件指纹；登录身份另走 `user_name/user_email` 独立明文字段，未登录省略）
 - 生命周期事件：`app_installed`（首启）/ `app_opened`（每日首开）
-- 使用事件 **12 项白名单**（白名单外事件名一律拒收）
+- 使用事件 **13 项白名单**（白名单外事件名一律拒收；2026-12-25 新增 `user_login`）
 - 离线补发队列（断网/宕机不丢数据，4xx 毒化丢弃、5xx/网络错误重试）
 - opt-out（不配置 / `enabled:false` = 零采集零足迹）
 
@@ -245,7 +255,7 @@ D1 库：telemetry-db（独立库，账号内第 3 个）
 | **日活 DAU** | 当日去重 `device_id` | `app_opened` |
 | **留存率** | 第 N 天仍出现 `app_opened` 的新用户占比（cohort 按 `first_seen.first_ts` 所在自然日分组） | `first_seen` + `app_opened` |
 | **总装机量** | 累计去重 `device_id` | `first_seen` |
-| **功能使用率** | 各功能事件计数 / 活跃用户数 | 12 项白名单 |
+| **功能使用率** | 各功能事件计数 / 活跃用户数 | 13 项白名单 |
 | **升级率** | `update_result` 的 downloaded/installed 计数 | 同上 |
 
 **三条必须写死的口径规则**（v2 新增，v1 缺失会导致两台机器算出不同数）：
@@ -257,12 +267,13 @@ D1 库：telemetry-db（独立库，账号内第 3 个）
    禁止用本地时区——全球用户场景下无法统一，而混用会让"手查 SQL 对不上看板"。
 3. **留存算法**：`cohort_day = date(first_seen.first_ts)`；留存 N 天 = 该 cohort 中在 `cohort_day + N` 当天有 `app_opened` 的设备数 / 该 cohort 设备数。SQL 见附录 C。
 
-**12 项事件白名单**（应用端已实现，名字以此为准；Worker 白名单用显式数组常量，不要靠前缀匹配）：
+**13 项事件白名单**（应用端已实现，名字以此为准；Worker 白名单用显式数组常量，不要靠前缀匹配）：
 
 | 事件名 | 含义 | tag 取值域 |
 |---|---|---|
 | `feature_single` / `feature_batch` / `feature_tp2ls` / `feature_compare` | 四大功能入口 | — |
 | `feature_feedback` | 提交反馈 | — |
+| `user_login` | 保存本机登录信息 | —；必须至少带 `user_name` 或 `user_email` |
 | `check_hit` | 检查项命中 | 检查项 ID 集合（**需从源码导出核对**是否全匹配 `[A-Za-z0-9_-]{1,32}`，含点号/中文会被 400 静默丢弃） |
 | `err_network` / `err_auth` / `err_validation` / `err_server` | 错误码计数 | — |
 | `perf_batch` | 批量性能档位 | **枚举**：`sec` / `min` / `tenmin` |
@@ -284,7 +295,7 @@ D1 库：telemetry-db（独立库，账号内第 3 个）
     "screen": "",
     "title": "机器人程序检查&转换工具",
     "url": "app://telemetry",
-    "name": "app_installed | app_opened | <12 项白名单之一>",
+    "name": "app_installed | app_opened | <13 项白名单之一>",
     "id": "<device_id，匿名 UUID v4>",
     "timestamp": "<客户端 Unix 秒，v2 新增>",
     "event_id": "<幂等键，v2 新增>",
@@ -292,6 +303,8 @@ D1 库：telemetry-db（独立库，账号内第 3 个）
       "version": "<应用版本，如 6.23.0>",
       "os": "windows",
       "tag": "<聚合键，字母数字-_，≤32 字符>",
+      "user_name": "<已登录姓名，可选，明文，≤24 Unicode 字符；未登录省略>",
+      "user_email": "<已登录邮箱，可选，明文，≤64 Unicode 字符；未登录省略>",
       "stale_exe": "<v3.5.1 新增，可选：'1' 表示该事件来自一个**更旧的 exe 副本**（客户端在本机见过的最高版本之下）>"
     }
   }
@@ -303,7 +316,7 @@ D1 库：telemetry-db（独立库，账号内第 3 个）
 | 状态码 | 含义 | 应用端行为 |
 |---|---|---|
 | **2xx**（含 **204**） | 已收妥 | 从队列移除，不重试 |
-| **4xx**（**401 / 403 / 429 除外**，见下方专条） | 报文非法（毒报文） | **丢弃且不重试**——校验不过就返 400 |
+| **4xx**（**401 / 403 / 429 除外**，见下方专条） | 报文非法（毒报文） | **丢弃且不重试**——校验不过就返 400；身份非法或 `user_login` 缺身份为 `400 bad_user_identity` |
 | **5xx** | 服务端故障 | **重试并入离线队列**（上限后丢最旧） |
 | **超时 / 连接错误 / 无响应**（v3.4 新增） | **结果未知**：请求可能已到达并入库，也可能没有 | **按 5xx 处理——重试并入离线队列**，靠 `event_id` 幂等兜底 |
 | **401**（v3.4 新增） | 上报端鉴权失败：缺 `X-Ingest-Key` 或值不匹配 | 归类 `auth`：**不静默丢弃、不无限重试**——打明确错误日志，事件保留在队列（上限内），密钥修好后自动补发 |
@@ -467,7 +480,9 @@ CREATE TABLE IF NOT EXISTS events (
   app_version TEXT NOT NULL DEFAULT '',
   os          TEXT NOT NULL DEFAULT '',
   ts          INTEGER NOT NULL,              -- 事件发生时间（优先取客户端 timestamp）
-  recv_ts     INTEGER NOT NULL               -- 服务端接收时间（用于"接收口径"回退统计）
+  recv_ts     INTEGER NOT NULL,              -- 服务端接收时间（用于"接收口径"回退统计）
+  user_name   TEXT NOT NULL DEFAULT '',      -- 登录姓名，明文独立字段；未登录为空
+  user_email  TEXT NOT NULL DEFAULT ''       -- 登录邮箱，明文独立字段；未登录为空
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_event_id ON events(event_id) WHERE event_id <> '';
 CREATE INDEX IF NOT EXISTS idx_events_name_ts ON events(name, ts);
@@ -500,13 +515,14 @@ CREATE TABLE IF NOT EXISTS daily_rollup (
 | `GET /dashboard?token=` | 读 `daily_rollup`，渲染：今日新增 / 昨日新增 / 7 日 DAU / 7 日留存 / 功能 Top / 错误 Top / 版本分布 / 更新结果 / **今日因闸门丢弃数** | 200 / 401 |
 | `GET /api/export?from=&to=&token=` | CSV 导出明细（含 device_id → 按个人数据对待，落盘位置与保留期写进隐私声明）——**第二阶段再做**，最小实现可先只留 `/api/send` + `/dashboard` + `/healthz` | 200 / 401 |
 | `GET /healthz` | 存活 + 今日闸门用量（请求/写行/存储）+ 最近错误计数（给监控与排障用） | 200 |
-| **Cron（1 个）** | 每日：① 聚合 `daily_rollup` 刷新 ② 删除 `ts` 超 90 天的 `events` ③ 清理超期的 `first_seen` | — |
+| **Cron（1 个）** | 每日：① 聚合 `daily_rollup` 刷新 ② 删除 `ts` 超 90 天的 `events` ③ 清理超期的 `first_seen` ④ 删除超过 90 天的 `user_name/user_email` 身份维度聚合行 | — |
 
 **校验清单（任一不过 → 400，客户端丢弃）**：
 `type == "event"` · `payload.website == "robot-backup-checker"` · `payload.hostname == "app"` ·
-`payload.name ∈ 14 个白名单常量` · `payload.id` 匹配 UUID **v1–v8、大小写不敏感**
+`payload.name ∈ 15 个白名单常量` · `payload.id` 匹配 UUID **v1–v8、大小写不敏感**
 （实现已放宽：v7 与大写 UUID 均接受；早先"仅 v4 小写"会让这类客户端 100% 静默丢数）·
 `payload.data.tag` 匹配 `[A-Za-z0-9_-]{1,32}` **且**（若该事件有固定取值域）tag ∈ 枚举 ·
+`user_name/user_email` 若存在必须是字符串，允许中文，分别 ≤24/64 Unicode 字符且无控制字符；`user_login` 至少带其一，否则 `400 bad_user_identity` ·
 `payload.timestamp` 若存在则 |now − ts| ≤ 30 天 ·
 报文体 > 4096 字节 → **413**（先查 `Content-Length`，不把整个 body 读进内存）。
 
@@ -654,7 +670,7 @@ npx wrangler deploy --config wrangler.local.toml
 | 1c | **⚠️ 报文缺 `event_id` / `timestamp`（2026-11-02 实测新增）** | 实测 6.23.1 真实报文：`payload` 里**没有 `event_id`，也没有 `timestamp`**。后果：① 服务端只能按 `id:name:tag:ts` 派生幂等键，而 `ts` 每次重试都变 → **唯一索引失效 → 补发风暴会重复计数**（幂等这个设计目标没达成）；② `ts` 退回服务端接收时间 → 客户端事件时刻丢失，判据 5「`ts` 取客户端时间戳」不成立。需在 `payload` 补 `timestamp`（客户端 Unix 秒）与 `event_id`（幂等键，重发同一条保持不变） | 0.5 天 |
 | 1d | **测试流量「双标记」（v3.8 新增，双方拍板）** | 验收/压测流量必须同时带两个标记：① 测试 `device_id` 首段全零 `00000000-xxxx-4xxx-xxxx-xxxxxxxxxxxx`；② 指向**测试 endpoint / website_id**（`robot-checker-test` + 独立 D1 库）。服务端统计口径已按「非 `0000%`」**天然排除**测试数据。详见 §6.1 ⚠️ **2026-11-09 复核：标记①在 v6.26.0 产物里未找到对应开关（扫描无结果），实际只有标记②生效 → 规矩与实现待对齐** | 0.5 天 |
 | 2 | **界面 opt-out 开关** | 设置区「使用统计」开关 → **写 `enabled:false`（总开关 = 真零采集）**；`usage_enabled` 若保留则作为独立二级开关，有独立入口 | 含上 |
-| 3 | **隐私声明** | README/发布页/GitHub Release 说明：匿名统计收集什么（14 事件 + 版本 + OS + 匿名设备 ID）、**不收集什么**、怎么关 | 文档 |
+| 3 | **隐私声明** | README/发布页/GitHub Release 说明：收集什么（13 项使用事件 + 生命周期 + 版本 + OS + 匿名设备 ID；**已登录时姓名/邮箱明文独立字段**）、未登录不含什么、怎么关、身份保留 90 天 | 文档 |
 | 4 | **契约配合（v2 新增）** | 报文加 `timestamp`（客户端 Unix 秒）与 `event_id`（幂等键）；客户端把 204 视为"已收妥直接丢弃"；5xx 指数退避 | 0.5 天 |
 | 5 | 发版 | 6.23.0 全链门禁 + 签名 + 发布 | 常规 |
 
@@ -726,10 +742,10 @@ npx wrangler deploy --config wrangler.local.toml
 
 ## 7. 隐私与合规
 
-- **匿名**：随机 UUID，无用户名/主机名/路径/机器人名/文件名入报文（事件名与 tag 双层白名单拦截）
+- **设备匿名、登录身份明示**：随机 UUID，无主机名/路径/机器人名/文件名入报文；已登录姓名/邮箱按用户选择的方案 B 以 `user_name/user_email` 独立明文字段上报，未登录省略。事件名与 tag 仍有双层白名单拦截
 - **明示**：发布页与 README 声明统计项；软件内开关可见
-- **可控**：一键关闭；关闭后零采集零足迹
-- **最少留存**：明细 `events` **保留 90 天**（Cron 清理）；`first_seen` 按同周期清理；聚合表长期保留（行数极小）
+- **可控**：一键关闭；关闭使用事件与身份采集，保留匿名首启/心跳；未配置或 `enabled:false` 时零采集零足迹
+- **最少留存**：明细 `events` **保留 90 天**（Cron 清理）；`first_seen` 按同周期清理；`daily_rollup` 普通计数可长期保留，但 `user_name/user_email` 身份维度聚合行也按 90 天清理
 - **传输**：全链 HTTPS（CF 自动证书）
 - **不落 IP**：D1 不入库 IP（CF 边缘日志层面有 IP，见 §7 保留期）
 
@@ -737,7 +753,7 @@ npx wrangler deploy --config wrangler.local.toml
 
 挂靠到一个**已有用户账号与独立隐私政策的公开服务域**下，会带来三项额外义务：
 
-1. **披露**：misakanet.org 的隐私政策需增补"本域另提供匿名使用统计端点（`telemetry.misakanet.org`）"——
+1. **披露**：misakanet.org 的隐私政策需增补"本域另提供使用统计端点（`telemetry.misakanet.org`）：匿名设备 ID，已登录时姓名/邮箱按用户明示选择上报并保留 90 天"——
    否则一个不做遥测的 MisakaNet 用户访问 misakanet.org 时，无法区分"访问了 misaka"与"访问了机器人工具的遥测端点"。
    若不想改 misaka 的隐私政策，**替代方案是用一个独立域名**（附录 D 阶段 2）。
 2. **数据不关联（红线）**：遥测的 `device_id` **不得**与 MisakaNet 的账号 / 节点 ID / 语料库产生任何关联——

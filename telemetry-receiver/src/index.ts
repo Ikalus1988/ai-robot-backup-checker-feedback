@@ -51,7 +51,8 @@ const FEATURES = [
   "check_hit", "err_network", "err_auth", "err_validation", "err_server",
   "perf_batch", "update_result",
 ];
-const ALLOWED = new Set<string>([...LIFECYCLE, ...FEATURES]);
+const ACCOUNT_EVENTS = ["user_login"];
+const ALLOWED = new Set<string>([...LIFECYCLE, ...FEATURES, ...ACCOUNT_EVENTS]);
 
 // tag 值域：比字符集更严，挡住造值污染统计
 const TAG_ENUM: Record<string, string[]> = {
@@ -68,6 +69,8 @@ const TAG_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_BODY = 4096;
 const DAY = 86400;
+const USER_NAME_MAX_CHARS = 24;
+const USER_EMAIL_MAX_CHARS = 64;
 
 // 上报端共享密钥的请求头名（客户端必须带）
 const INGEST_KEY_HEADER = "X-Ingest-Key";
@@ -80,6 +83,32 @@ const DEFAULT_BACKLOG_ROWS = 1000;
 
 const json = (status: number, obj: unknown) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json" } });
+
+export interface IdentityFields {
+  userName: string;
+  userEmail: string;
+}
+
+export type IdentityParseResult =
+  | { ok: true; identity: IdentityFields }
+  | { ok: false; error: "bad_user_identity" };
+
+function identityText(value: unknown, maxChars: number): string | null {
+  if (value === undefined) return "";
+  if (typeof value !== "string") return null;
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return null;
+  const text = value.trim();
+  return Array.from(text).length <= maxChars ? text : null;
+}
+
+/** 身份独立校验，绝不复用 ASCII tag 规则；中文按 Unicode 字符计数。 */
+export function parseIdentityFields(data: Record<string, unknown>, requireIdentity: boolean): IdentityParseResult {
+  const userName = identityText(data.user_name, USER_NAME_MAX_CHARS);
+  const userEmail = identityText(data.user_email, USER_EMAIL_MAX_CHARS);
+  if (userName === null || userEmail === null) return { ok: false, error: "bad_user_identity" };
+  if (requireIdentity && !userName && !userEmail) return { ok: false, error: "bad_user_identity" };
+  return { ok: true, identity: { userName, userEmail } };
+}
 
 // ── 常数时间比较 ──────────────────────────────────────────────
 // 共享密钥/看板口令都不能用 !== 比：常规字符串比较会在第一个不同字节处短路，
@@ -607,7 +636,10 @@ async function handleSend(req: Request, env: Env, _ctx: ExecutionContext) {
   if (typeof p.name !== "string" || !ALLOWED.has(p.name)) return json(400, { error: "bad_name" });
   if (typeof p.id !== "string" || !UUID_RE.test(p.id)) return json(400, { error: "bad_id" });
 
-  const data = (p.data && typeof p.data === "object") ? p.data : {};
+  const data = (p.data && typeof p.data === "object" && !Array.isArray(p.data)) ? p.data : {};
+  const identityResult = parseIdentityFields(data, p.name === "user_login");
+  if (!identityResult.ok) return json(400, { error: identityResult.error });
+  const { userName, userEmail } = identityResult.identity;
   const tag = typeof data.tag === "string" ? data.tag : "";
   // 契约 v3.5.1：data.stale_exe —— 客户端在**入队时**判定「本机见到的最高版本」，
   // 若本事件来自一个更旧的 exe 副本，就带上 stale_exe="1"（版本号如实报，但可辨识）。
@@ -706,8 +738,8 @@ async function handleSend(req: Request, env: Env, _ctx: ExecutionContext) {
   const statements = [
     env.DB.prepare(
       `INSERT OR IGNORE INTO events
-         (event_id, device_id, name, tag, app_version, os, ts, recv_ts, stale_exe, version_below_max)
-       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)`,
+         (event_id, device_id, name, tag, app_version, os, ts, recv_ts, stale_exe, version_below_max, user_name, user_email)
+       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)`,
     ).bind(
       eventId,
       p.id,
@@ -719,6 +751,8 @@ async function handleSend(req: Request, env: Env, _ctx: ExecutionContext) {
       recvTs,
       staleExe,
       versionBelowMax,
+      userName,
+      userEmail,
     ),
   ];
 
@@ -841,6 +875,12 @@ const LIVE_SQL: string[] = [
      FROM events WHERE name LIKE 'feature_%' AND ts >= ?1 AND ${TEST_DEVICE_EXCLUDE} GROUP BY name`,
   `SELECT 'err' AS metric, name AS dim, COUNT(*) AS value
      FROM events WHERE name LIKE 'err_%' AND ts >= ?1 AND ${TEST_DEVICE_EXCLUDE} GROUP BY name`,
+  `SELECT 'user_login' AS metric, '' AS dim, COUNT(*) AS value
+     FROM events WHERE name='user_login' AND ts >= ?1 AND ${TEST_DEVICE_EXCLUDE}`,
+  `SELECT 'user_name' AS metric, user_name AS dim, COUNT(DISTINCT device_id) AS value
+     FROM events WHERE user_name <> '' AND ts >= ?1 AND ${TEST_DEVICE_EXCLUDE} GROUP BY user_name`,
+  `SELECT 'user_email' AS metric, user_email AS dim, COUNT(DISTINCT device_id) AS value
+     FROM events WHERE user_email <> '' AND ts >= ?1 AND ${TEST_DEVICE_EXCLUDE} GROUP BY user_email`,
   // 观测（非口径）：① 客户端标记的「来自旧 exe 副本」事件（权威语义）
   `SELECT 'stale' AS metric, '' AS dim, COUNT(*) AS value
      FROM events WHERE stale_exe=1 AND ts >= ?1 AND ${TEST_DEVICE_EXCLUDE}`,
@@ -959,6 +999,7 @@ td,th{border:1px solid #ddd;padding:4px 8px;font-size:14px}</style>
 <b>gate_*</b> 为实时闸门计数（gate_dropped = 因闸门丢弃数，gate_paused = 存储闸门触发）。<br>
 dau = 发过 app_opened 的去重设备数 · new_users = 首见设备数 · events = 去重事件总数 ·
 feature_* = 各功能事件数 · err = 各错误事件数 ·
+user_login = 登录事件数 · user_name / user_email = 各姓名/邮箱<b>发过任意事件</b>的去重设备数 ·
 version = 各版本<b>发过任意事件</b>的去重设备数（可大于 dau：只发功能事件未发 app_opened 的设备计入 version 不计入 dau）。
 </p>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
@@ -987,7 +1028,7 @@ async function readStoreSize(env: Env): Promise<{ mb: number | null; source: str
   }
   try {
     const r = await env.DB.prepare(
-      `SELECT (SELECT COALESCE(SUM(LENGTH(event_id)+LENGTH(device_id)+LENGTH(name)+LENGTH(tag)+LENGTH(app_version)+LENGTH(os)),0) FROM events)
+      `SELECT (SELECT COALESCE(SUM(LENGTH(event_id)+LENGTH(device_id)+LENGTH(name)+LENGTH(tag)+LENGTH(app_version)+LENGTH(os)+LENGTH(user_name)+LENGTH(user_email)),0) FROM events)
             + (SELECT COALESCE(SUM(LENGTH(device_id)),0) FROM first_seen)
             + (SELECT COALESCE(SUM(LENGTH(day)+LENGTH(metric)+LENGTH(dim)),0) FROM daily_rollup) AS bytes`,
     ).first<{ bytes: number }>();
@@ -1029,6 +1070,8 @@ async function handleHealth(env: Env) {
     req_limit: reqLimit,
     evt_limit: evtLimit,
     retention_days: retention,
+    identity_retention_days: retention,
+    identity_fields: ["user_name", "user_email"],
     // 限流配置（注意是 per-isolate，不是全局精确）
     rate_limit_per_min: resolveRateLimit(env),
     rate_limit_scope: "per-isolate",
@@ -1085,6 +1128,24 @@ const ROLLUP_SQL: string[] = [
           COUNT(*) AS value
      FROM events
     WHERE name LIKE 'err_%' AND ts >= strftime('%s','now','-${ROLLUP_WINDOW_DAYS} days')
+      AND ${TEST_DEVICE_EXCLUDE}
+    GROUP BY 1, 3`,
+  `SELECT date(ts,'unixepoch') AS day, 'user_login' AS metric, '' AS dim,
+          COUNT(*) AS value
+     FROM events
+    WHERE name='user_login' AND ts >= strftime('%s','now','-${ROLLUP_WINDOW_DAYS} days')
+      AND ${TEST_DEVICE_EXCLUDE}
+    GROUP BY 1`,
+  `SELECT date(ts,'unixepoch') AS day, 'user_name' AS metric, user_name AS dim,
+          COUNT(DISTINCT device_id) AS value
+     FROM events
+    WHERE user_name <> '' AND ts >= strftime('%s','now','-${ROLLUP_WINDOW_DAYS} days')
+      AND ${TEST_DEVICE_EXCLUDE}
+    GROUP BY 1, 3`,
+  `SELECT date(ts,'unixepoch') AS day, 'user_email' AS metric, user_email AS dim,
+          COUNT(DISTINCT device_id) AS value
+     FROM events
+    WHERE user_email <> '' AND ts >= strftime('%s','now','-${ROLLUP_WINDOW_DAYS} days')
       AND ${TEST_DEVICE_EXCLUDE}
     GROUP BY 1, 3`,
   // 观测（非口径）：① 客户端标记的「旧 exe 副本」事件 ② 版本低于本设备最高版本的事件
@@ -1228,6 +1289,12 @@ async function rollupAndCleanup(env: Env) {
   }
   await env.DB.prepare(
     `DELETE FROM first_seen WHERE first_ts < strftime('%s','now', ?1)`,
+  ).bind(`-${retention} days`).run();
+  // 明文身份维度也必须与 events 同周期清理，不能因 daily_rollup 长期保留而无限留存。
+  // user_login 只是计数、不含明文身份，可继续作为普通聚合长期保留。
+  await env.DB.prepare(
+    `DELETE FROM daily_rollup
+      WHERE metric IN ('user_name', 'user_email') AND day < date('now', ?1)`,
   ).bind(`-${retention} days`).run();
 
   // 3) 存储闸门：清理后仍有超期未删的行 → 超过阈值 → 暂停上报（返 204）

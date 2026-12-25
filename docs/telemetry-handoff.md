@@ -1,5 +1,12 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.13 变更（2026-12-25，登录身份接收端支持）**：新增 `user_login` 事件，使用事件白名单为 13 项；
+> 已登录客户端在 `payload.data` 携带明文 `user_name` / `user_email`，未登录省略。Worker 独立校验类型、
+> 控制字符与 24/64 Unicode 字符上限，`user_login` 必须至少带姓名或邮箱，非法身份返回 `400 bad_user_identity`。
+> 身份写入 `events` 同名列；看板新增 `user_login`、`user_name`、`user_email` 指标。
+> 现有 D1 必须先执行 `migrations/2026-12-25-add-user-identity.sql`，再部署 Worker，最后发布新客户端。
+> 明文身份随 events 保留 90 天，`daily_rollup` 的身份维度聚合行也按同周期由 cron 清理。
+
 > v1.2 · 2026-10-29 · 配套计划书：`docs/telemetry-launch-plan.md`
 > **本文件自包含**：实施所需的一切接口/规格/命令/判据都在这里，不依赖任何对话背景。
 > 已拍板口径：**默认开 + 界面可关 + 明示**（选项见计划书 §6）。
@@ -119,6 +126,8 @@
       "version": "<应用版本号，如 6.22.2>",
       "os":      "windows",
       "tag":     "<聚合键，见 §2.2 规则>",
+      "user_name": "<已登录姓名，可选，明文，≤24 Unicode 字符；未登录省略>",
+      "user_email": "<已登录邮箱，可选，明文，≤64 Unicode 字符；未登录省略>",
       "stale_exe": "<v1.6 新增，可选：'1' = 该事件来自一个更旧的 exe 副本>"
     }
   }
@@ -127,7 +136,7 @@
 
 - **响应语义（应用端重试逻辑依赖，必须遵守）**：
   - `2xx` = 已收妥（应用端从队列移除）
-  - `4xx` = 报文非法（应用端**丢弃且不重试**）——校验不过就返 400
+  - `4xx` = 报文非法（应用端**丢弃且不重试**）——校验不过就返 400；身份非法或 `user_login` 缺身份为 `400 bad_user_identity`
   - `5xx` = 服务端故障（应用端**重试并入离线队列**，上限后丢最旧）
   - **超时 / 连接错误 / 空响应 = 结果未知**（应用端**重试并入离线队列**，同 5xx）——
     ⚠️ **绝不可按 4xx 丢弃**，详见下面的「超时语义」专条
@@ -195,7 +204,7 @@
 | `app_installed` | 该 device_id **首次启动**（仅一次） | **新用户数** |
 | `app_opened` | 每日首次启动 | **日活 DAU / 留存** |
 
-**使用事件（FEAT-20，12 项白名单）**：
+**使用事件（FEAT-20，13 项白名单）**：
 | name | 含义 | tag 约定 |
 |---|---|---|
 | `feature_single` | 单台检查入口 | — |
@@ -203,6 +212,7 @@
 | `feature_tp2ls` | TP转LS 入口 | — |
 | `feature_compare` | 程序对比入口 | — |
 | `feature_feedback` | 提交反馈 | — |
+| `user_login` | 保存本机登录信息 | —；必须至少带 `user_name` 或 `user_email` |
 | `check_hit` | 检查项命中 | 检查项 ID（如 `MOVE-01`） |
 | `err_network` / `err_auth` / `err_validation` / `err_server` | 错误码计数 | — |
 | `perf_batch` | 批量性能档位 | `sec` / `min` / `tenmin` |
@@ -240,7 +250,7 @@
 - **语义**：
   - 文件不存在 → **零采集零足迹**（现状行为，已测锁）
   - `enabled: false` → 零采集（总开关 = 界面「使用统计」开关写这个字段）
-  - `usage_enabled: false` → 只关 12 项使用事件，保留首启/心跳
+  - `usage_enabled: false` → 关闭 13 项使用事件与登录身份上报，保留匿名首启/心跳
   - `website_id` 固定用 `robot-backup-checker`（v1.4：与客户端 6.23.1 模板一致；原为 `robot-checker`，不匹配 → 400 静默丢数）
   - `ingest_key` = 上报端共享密钥；客户端**每次 `POST {endpoint}` 都要带
     `X-Ingest-Key: <这个值>` 头**。**不内嵌进二进制**，由部署方线下下发、随配置下发。
@@ -251,11 +261,12 @@
 
 ### 2.4 隐私红线（实现与评审的硬约束）
 
-1. `hostname` 恒为 `"app"`——真实主机名/用户名/路径绝不进报文
-2. 事件名与 tag 双层白名单；**禁止**把文件名/机器人名/自由文本塞进 name/tag
+1. `hostname` 恒为 `"app"`——真实主机名/路径绝不进报文；登录姓名/邮箱按方案 B 作为独立明文字段进入 `data`，未登录省略
+2. 事件名与 tag 双层白名单；**禁止**把文件名/机器人名/自由文本塞进 name/tag；身份必须走 `user_name/user_email`
 3. 服务端**不落 IP 入库**（CF 边缘日志除外，见计划书 §7 保留期）
-4. 传输全链 HTTPS
-5. 可关闭（见 §2.3）；发布页/README 明示（见工作项 B-3）
+4. 传输全链 HTTPS；明文 HTTP 的内网抓包风险由用户知情并接受
+5. 可关闭（见 §2.3）；`usage_enabled:false` 不报使用事件与身份。明文身份随 events 保留 90 天，身份聚合维度也按同周期清理
+6. 发布页/README 明示（见工作项 B-3）
 
 ---
 
@@ -280,7 +291,7 @@
 | 端点 | 行为 |
 |---|---|
 | `POST /api/send` | 鉴权（`X-Ingest-Key`）→ 校验（§2.1/2.2）→ INSERT `events` + upsert `first_seen` → 200 `{ok:true}`；闸门触发 → **204**；非法 400；鉴权失败 **401**；报文过大 **413**；限流 **429**（唯一可重试 4xx）；D1 失败 503 |
-| `GET /dashboard?token=<口令>` | 单页看板：今日新增 / 昨日新增 / 7日DAU / 7日留存 / 功能事件 Top / 版本分布 |
+| `GET /dashboard?token=<口令>` | 单页看板：DAU / 新用户 / 功能事件 / 版本 / `user_login` 登录数 / 按姓名与邮箱的去重设备数 |
 | `GET /healthz` | 存活 + 今日闸门用量（req/evt/dropped/paused/over_budget） |
 | `GET /api/export?from=&to=&token=<口令>` | CSV 导出（远期接飞书用，**第二阶段，当前未实现**） |
 
@@ -314,7 +325,9 @@ SELECT name, COUNT(*) c FROM events WHERE name LIKE 'feature_%' AND ts >= strfti
 ```bash
 npm create cloudflare@latest -- telemetry-receiver   # Worker + TypeScript
 wrangler d1 create telemetry-db                      # database_id → wrangler.toml
-wrangler d1 execute telemetry-db --file schema.sql
+wrangler d1 execute telemetry-db --remote --file schema.sql
+# 已有库不要只跑上面的 IF NOT EXISTS；登录身份迁移必须单独执行：
+wrangler d1 execute telemetry-db --remote --file migrations/2026-12-25-add-user-identity.sql
 npx wrangler deploy                                  # → https://telemetry-receiver.<子域>.workers.dev
 ```
 
@@ -337,7 +350,7 @@ npx wrangler deploy                                  # → https://telemetry-rec
 |---|---|---|---|
 | B-1 | **首启默认配置 bootstrap** | 应用启动时若 `%APPDATA%/robot-backup-checker/telemetry.json` 不存在 → 写入 §2.3 默认内容（endpoint 用单点常量 `TELEMETRY_DEFAULT_ENDPOINT`）。**存在则绝不覆盖**（保护 opt-out） | `src-tauri/src/commands/telemetry.rs`（`config_dir()`/`load_config()` 附近）或 `main.rs` setup；注意测试口 `ROBOT_CHECKER_CONFIG_DIR` 与 `config_dir_lock`（见该文件测试段） |
 | B-2 | **界面「使用统计」开关** | 一个常驻可见的开关（建议：应用标题栏/关于区）。开 → 写 `enabled:true`；关 → `enabled:false`（即零采集）。切换即时生效，toast 提示「已开启/已关闭使用统计」 | 前端任何常驻区域；写配置走一个新的 Tauri command 或复用 `history.rs` 风格的 fs 写；runtime.js 加包装（invoke 参数对象里**不能写注释**——ipcContract 测试用正则抽参数名） |
-| B-3 | **隐私声明** | README + GitHub Release 模板加一段：收集「匿名设备 ID + 版本 + 操作系统 + 事件计数」，不含任何身份/文件/主机名；关闭方法（界面开关/删配置文件） | `README.md`、发版 notes 模板 |
+| B-3 | **隐私声明** | README + GitHub Release 模板加一段：收集「匿名设备 ID + 版本 + 操作系统 + 事件计数；已登录时姓名/邮箱明文独立字段」，未登录不含身份/文件/主机名；关闭方法（界面开关/删配置文件），身份保留 90 天 | `README.md`、发版 notes 模板 |
 | B-4 | 发版 **6.23.0** | 版本号三处同步（package.json / src-tauri/Cargo.toml / src-tauri/tauri.conf.json）→ 全链门禁 → 签名产物 → GitHub Release 五件（ASCII 资产名） | 流程见 §5 |
 
 **测试要求**：bootstrap 单测（无配置→写入；已有→不覆盖）+ 开关写配置单测 + 真机验收（§7）。
