@@ -34,6 +34,20 @@ import {
   feedbackCountsByName,
 } from "./feedback.ts";
 import { loadIdentity, renderIdentityHtml, renderDashboardHtml } from "./dashboard.ts";
+import {
+  handleCorsPreflight,
+  handleOtpSend,
+  handleOtpVerify,
+  handleAuthRefresh,
+  handleAuthLogout,
+  handleMeGet,
+  handleMeProfilePatch,
+  handleMeAvatarPut,
+  handleMeAvatarGet,
+  getAuthHealthInfo,
+} from "./auth.ts";
+import { handlePrivacy } from "./privacy.ts";
+import type { EmailSender } from "./email.ts";
 
 export interface Env {
   DB: D1Database;
@@ -60,6 +74,14 @@ export interface Env {
   FEEDBACK_DEVICE_LIMIT_PER_HOUR?: string;
   /** 可选：R2 bucket（存反馈截图）。绑了就优先用它，否则落 D1。 */
   FEEDBACK_BUCKET?: R2Bucket;
+  /** v6.37.0 账号认证与离线许可（全部走 wrangler secret put，不入仓） */
+  RESEND_API_KEY?: string;
+  OTP_HMAC_SECRET?: string;
+  LEASE_SIGNING_KEY?: string;
+  /** 仅限本地单测/开发联调（DEV_OTP_ECHO=1），生产严禁配置 */
+  DEV_OTP_ECHO?: string;
+  /** 测试注入自定义邮件发送器 */
+  __EMAIL_SENDER?: EmailSender;
 }
 
 
@@ -220,6 +242,16 @@ export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     try {
+      if (req.method === "OPTIONS" && url.pathname.startsWith("/api/")) return handleCorsPreflight(req);
+      if (req.method === "POST" && url.pathname === "/api/auth/otp/send") return await handleOtpSend(req, env);
+      if (req.method === "POST" && url.pathname === "/api/auth/otp/verify") return await handleOtpVerify(req, env);
+      if (req.method === "POST" && url.pathname === "/api/auth/refresh") return await handleAuthRefresh(req, env);
+      if (req.method === "POST" && url.pathname === "/api/auth/logout") return await handleAuthLogout(req, env);
+      if (req.method === "GET" && url.pathname === "/api/me") return await handleMeGet(req, env);
+      if (req.method === "PATCH" && url.pathname === "/api/me/profile") return await handleMeProfilePatch(req, env);
+      if (req.method === "PUT" && url.pathname === "/api/me/avatar") return await handleMeAvatarPut(req, env);
+      if (req.method === "GET" && url.pathname === "/api/me/avatar") return await handleMeAvatarGet(req, env);
+      if (req.method === "GET" && url.pathname === "/privacy") return handlePrivacy();
       if (req.method === "POST" && url.pathname === "/api/send") return await handleSend(req, env, ctx);
       if (req.method === "POST" && url.pathname === "/api/feedback") return await handleFeedbackPost(req, env);
       if (req.method === "GET" && url.pathname === "/api/export/feedbacks") {
@@ -286,6 +318,14 @@ const ENDPOINT_HINT =
   "  PATCH /api/feedbacks/:id       更新反馈状态/备注（看板口令）\n" +
   "  GET  /api/feedbacks/:id/screenshots/:sid  反馈截图（看板口令）\n" +
   "  GET  /api/export/feedbacks     反馈 CSV 导出（看板口令）\n" +
+  "  POST /api/auth/otp/send    发送登录验证码\n" +
+  "  POST /api/auth/otp/verify  校验验证码并登录/注册\n" +
+  "  POST /api/auth/refresh     续期离线许可\n" +
+  "  POST /api/auth/logout      退出并吊销令牌\n" +
+  "  GET  /api/me               当前用户信息\n" +
+  "  PATCH /api/me/profile      更新昵称/手机号\n" +
+  "  PUT/GET /api/me/avatar     上传/读取头像\n" +
+  "  GET  /privacy              隐私政策页面\n" +
   "  GET  /dashboard    看板（Authorization: Bearer <口令>，兼容 ?token=）\n" +
   "  GET  /healthz      存活 + 今日闸门用量";
 
@@ -608,6 +648,8 @@ async function handleSend(req: Request, env: Env, _ctx: ExecutionContext) {
   const identityResult = parseIdentityFields(data, p.name === "user_login");
   if (!identityResult.ok) return json(400, { error: identityResult.error });
   const { userName, userEmail } = identityResult.identity;
+  const userId = identityText(data.user_id, 32);
+  if (userId === null) return json(400, { error: "bad_user_identity" });
   const tag = typeof data.tag === "string" ? data.tag : "";
   // 契约 v3.5.1：data.stale_exe —— 客户端在**入队时**判定「本机见到的最高版本」，
   // 若本事件来自一个更旧的 exe 副本，就带上 stale_exe="1"（版本号如实报，但可辨识）。
@@ -706,8 +748,8 @@ async function handleSend(req: Request, env: Env, _ctx: ExecutionContext) {
   const statements = [
     env.DB.prepare(
       `INSERT OR IGNORE INTO events
-         (event_id, device_id, name, tag, app_version, os, ts, recv_ts, stale_exe, version_below_max, user_name, user_email)
-       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)`,
+         (event_id, device_id, name, tag, app_version, os, ts, recv_ts, stale_exe, version_below_max, user_id, user_name, user_email)
+       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)`,
     ).bind(
       eventId,
       p.id,
@@ -719,6 +761,7 @@ async function handleSend(req: Request, env: Env, _ctx: ExecutionContext) {
       recvTs,
       staleExe,
       versionBelowMax,
+      userId,
       userName,
       userEmail,
     ),
@@ -1081,6 +1124,8 @@ async function handleHealth(env: Env) {
     retention_days: retention,
     identity_retention_days: retention,
     identity_fields: ["user_name", "user_email"],
+    // 账号认证与离线许可验签公钥（不含私钥）
+    ...getAuthHealthInfo(env),
     // 应用内反馈通道（免用户 API Key）：开关 + 今日/累计条数（只读观测）
     feedback_enabled: true,
     feedback_today: feedbackToday,

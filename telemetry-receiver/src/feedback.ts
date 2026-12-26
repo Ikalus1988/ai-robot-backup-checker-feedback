@@ -25,6 +25,7 @@ import {
   timingSafeEqual,
   readBodyLimited,
 } from "./util.ts";
+import { resolveOptionalBearerUserId } from "./auth.ts";
 
 export interface FeedbackEnv {
   DB: D1Database;
@@ -58,6 +59,7 @@ const FIELD_LIMIT = {
   reporter: 64,
   user_name: 24,
   user_email: 64,
+  user_id: 32,
   app_version: 32,
   os_info: 64,
   page: 64,
@@ -150,6 +152,7 @@ export interface FeedbackInput {
   reporter: string;
   user_name: string;
   user_email: string;
+  user_id: string;
   app_version: string;
   os_info: string;
   page: string;
@@ -198,12 +201,13 @@ export function validateFeedback(body: unknown, websiteIds: string[]): {
   const reporter = pick("reporter", b.reporter);
   const user_name = pick("user_name", b.user_name);
   const user_email = pick("user_email", b.user_email);
+  const user_id = pick("user_id", b.user_id);
   const app_version = pick("app_version", b.app_version);
   const os_info = pick("os_info", b.os_info);
   const page = pick("page", b.page);
   const last_error = pick("last_error", b.last_error);
   if (device_id === null || contact === null || reporter === null || user_name === null ||
-      user_email === null || app_version === null || os_info === null || page === null ||
+      user_email === null || user_id === null || app_version === null || os_info === null || page === null ||
       last_error === null) {
     return { ok: false, error: "存在超长或非法的可选字段" };
   }
@@ -267,6 +271,7 @@ export function validateFeedback(body: unknown, websiteIds: string[]): {
       reporter,
       user_name,
       user_email,
+      user_id,
       app_version,
       os_info,
       page,
@@ -289,6 +294,7 @@ export interface FeedbackRow {
   reporter: string;
   user_name: string;
   user_email: string;
+  user_id: string;
   app_version: string;
   os_info: string;
   page: string;
@@ -306,7 +312,7 @@ export interface FeedbackItem extends FeedbackRow {
 }
 
 const FEEDBACK_COLUMNS =
-  "feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, " +
+  "feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, user_id, " +
   "app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note, " +
   "created_at, updated_at";
 
@@ -467,13 +473,15 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   const note = input.screenshot_notes.join("；");
   // 先按「计划入库的截图张数」写主表（校验后已知的张数），
   // 真正写完截图后若与实际不符再回填 —— 正常路径一次写入都不用多写。
+  // 可选关联登录态 user_id（Bearer 有效则自动补齐；未登录或无效 token 绝不阻断反馈提交）
+  const resolvedUserId = input.user_id || await resolveOptionalBearerUserId(req, env.DB);
   const plannedShots = input.screenshots.length;
   const inserted = await env.DB.prepare(
     `INSERT INTO feedbacks
-       (feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email,
+       (feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, user_id,
         app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note,
         created_at, updated_at)
-     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'open','',?16,?16)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'open','',?17,?17)
      ON CONFLICT(feedback_id) DO NOTHING`,
   ).bind(
     input.feedback_id,
@@ -485,6 +493,7 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
     input.reporter,
     input.user_name,
     input.user_email,
+    resolvedUserId,
     input.app_version,
     input.os_info,
     input.page,
