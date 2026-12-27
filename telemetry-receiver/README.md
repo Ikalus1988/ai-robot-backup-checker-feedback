@@ -5,23 +5,24 @@
 
 ## 契约正本在哪
 
-> **契约正本 = `docs/telemetry-launch-plan.md`，它不在本仓**，在公开仓
-> [`Ikalus1988/ai-robot-backup-checker-feedback`](https://github.com/Ikalus1988/ai-robot-backup-checker-feedback)
-> 的 `docs/` 目录下。
->
-> - 当前版本：**v3.4**（计划书顶部速览表最后一行写的是 v3.3，正文已含 v3.4 的「超时 = 结果未知」语义）
-> - 固定 commit 引用：`51ce67354f297f12fa0e5c2b1354125780c5b0d6`
->   （`docs/telemetry-launch-plan.md` 在该 commit 的内容；配套的 `docs/telemetry-handoff.md` 同 commit）
-> - 取文档用 `gh api repos/Ikalus1988/ai-robot-backup-checker-feedback/contents/docs/telemetry-launch-plan.md`，
->   **不要用 `raw.githubusercontent.com`**（其 CDN 缓存不刷新，会拿到旧版）。
->
-> **本仓是实现，契约正本在那个仓。** 本 README 只讲「怎么跑起来」「改了什么」「哪些还没做完」。
+**本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
-## ⚠️ 这个仓现在只是本地仓
+- `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.15**，含反馈通道鉴权/限流/闸门/保留期口径）
 
-- **代码不推进 `ai-robot-backup-checker-feedback`**（公开仓，其 README 明写"只放发布产物，不含源码"）。
-- **代码不推进 MisakaNet 仓**（会连带 schema 应用/备份/诊断/部署新鲜度等 7 处交叉，见计划书 §5.9）。
-- 内网 GitLab 到位后整体迁过去（纯 git 操作，无需改代码）。
+取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
+不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
+
+## 仓库现状
+
+- **接收端源码公开在本仓** `telemetry-receiver/`（Cloudflare Worker + D1）；客户端源码仍在内网 GitLab、不公开，
+  本仓同时放客户端发布产物。
+- **接收端已有离线单测与 CI**：`npm run check`（tsc）+ `npm test`（`node:test` + `node:sqlite` 内存 D1）；
+  `.github/workflows/telemetry-ci.yml` 在 PR / push 时自动运行（不改 `release.yml`）。
+- **已实现端点**包括应用内反馈接收、反馈看板管理 API 与 `GET /api/export/feedbacks` CSV 导出、
+  账号认证/离线许可与隐私页。旧文案「单测靠 curl 验收」「`/api/export` 未实现」已过期
+  （`/api/export/feedbacks` 已实现；明细导出仍属第二阶段）。
+- 部署、D1 生产迁移与生产数据清理仍由 **owner** 决策执行（本仓只带代码/迁移/SQL）。
 
 ## 文件
 
@@ -30,11 +31,15 @@
 | `wrangler.toml` | 部署配置的**公开版**：`cpu_ms` 刹车、每日 cron、D1 绑定、**每日成本闸门阈值**、限流阈值。CF 账号 ID 与 D1 库 ID 是占位符，真实值不入库 |
 | `wrangler.toml.example` | 部署用模板：复制成 `wrangler.local.toml` 后填真实 ID 再部署 |
 | `wrangler.local.toml` | **本地私有部署配置**（不入仓，`.gitignore` 已排除）：真实 `account_id` / `database_id`。部署与本地开发都用 `--config wrangler.local.toml` |
-| `schema.sql` | 6 张表：`events` / `first_seen` / `daily_rollup` / `gate` / `device_version` / `feedbacks` + `feedback_screenshots` |
-| `src/index.ts` | 入口：上报主链路 + 路由分发 + 看板 + cron，零依赖（无框架、无 zod） |
-| `src/feedback.ts` | 应用内反馈：接收端（免用户 API Key）+ 管理 API + CSV 导出 |
+| `schema.sql` | 全部表定义：遥测（`events` / `first_seen` / `daily_rollup` / `gate` / `device_version`）、反馈（`feedbacks` / `feedback_screenshots`）、账号（`users` / `verification_codes` / `auth_tokens` / `auth_rate_limits`） |
+| `migrations/` | 已有库的幂等/补列迁移（按日期命名；新库直接跑 `schema.sql` 即可） |
+| `src/index.ts` | 入口：上报主链路 + 路由分发 + 看板 + `/healthz` + cron 聚合/清理，零依赖（无框架、无 zod） |
+| `src/feedback.ts` | 应用内反馈：接收端（免用户 API Key）+ 闸门/限流 + 管理 API + CSV 导出 + 保留期清理 |
+| `src/auth.ts` / `src/auth-crypto.ts` | v6.37.0 账号认证、邮箱验证码、离线许可签发/验签 |
 | `src/dashboard.ts` | 看板渲染（三个页签：概览 / 用户身份与使用明细 / 用户反馈） |
+| `src/privacy.ts` | 隐私政策页面（`GET /privacy`） |
 | `src/util.ts` | 共享工具：HTML 转义、语义化版本比较、常数时间比较、限长读体 |
+| `.github/workflows/telemetry-ci.yml` | 接收端 CI：PR/push 跑 `npm ci --include=dev` → `npm run check` → `npm test` |
 | `.dev.vars.example` | 本地 secrets 模板（复制成 `.dev.vars` 后填值，`.dev.vars` 不进仓库） |
 
 ## 端点
@@ -42,7 +47,9 @@
 ```
 POST /api/send      200 收妥 | 204 闸门主动丢弃 | 400 毒报文 | 401 鉴权失败
                     | 413 报文过大 | 429 限流 | 500 服务端配置错误 | 503 服务端故障
-POST /api/feedback  201 收妥 | 200 幂等重提 | 400 报文非法 | 401 带错 key | 429 限流
+POST /api/feedback  201 收妥 | 200 幂等重提 | 400 报文非法 | 401 带错 key
+                    | 429 限流（per-isolate / 单设备 / 无设备严桶 / daily-gate）
+                    | 503 通道关闭或存储闸门暂停（feedback_disabled / gate_paused）
 GET  /api/feedbacks            反馈列表（看板口令）
 PATCH /api/feedbacks/:id       更新反馈状态/备注（看板口令）
 GET  /api/feedbacks/:id/screenshots/:sid  反馈截图二进制（看板口令）
@@ -166,8 +173,11 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 |---|---|
 | 带 `X-Ingest-Key` 且与服务端 `INGEST_KEY` 一致 | 放行 |
 | 带 `X-Ingest-Key` 但**明显不对** | **401**（这是配置错误，要让人看见，别静默吞掉） |
-| **没带** `X-Ingest-Key` | 放行 —— 只要 `website` 对、字段合法、不超限、不超速率 |
+| **没带** `X-Ingest-Key` | 放行 —— 只要 `website` 对、字段合法、不超限、不超速率、未触闸门 |
 | 服务端没配 `INGEST_KEY` 但请求带了 key | **500**（配置错误，响亮失败） |
+| `FEEDBACK_ENABLED` 为 `0`/`false`/`off` | **503** `{"ok":false,"error":"feedback_disabled"}`（owner 总开关） |
+| 存储闸门 `gate.paused=1` | **503** `{"ok":false,"error":"gate_paused"}`（清理跟不上写入时先停反馈写库） |
+| 反馈独立日闸门触顶 | **429** `{"ok":false,"error":"rate_limited","scope":"daily-gate","retry_after":N}` + `Retry-After` 头 |
 
 请求体字段（字段名固定，勿改）：
 
@@ -193,7 +203,8 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 ```
 
 失败：`400` + `{"ok":false,"error":"…","message":"…"}`（缺 title/description、非法 kind、超长、超过 4MB）、
-`401`、`429`（带 `retry_after`）、`500`（服务端配置错误）。
+`401`、`429`（带 `retry_after` 与 `scope`：`per-isolate` / `per-device` / `no-device` / `daily-gate`）、
+`503`（`feedback_disabled` / `gate_paused`）、`500`（服务端配置错误）。
 
 ⚠️ **截图超限只跳那一张图，反馈正文 100% 保留**：单张超过 750KB、base64 不合法、类型不在
 `png/jpeg/webp` 列表里 → 跳过该图并把原因写进 `feedbacks.screenshot_note`，**绝不整条 500 掉**。
@@ -226,10 +237,29 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 `Authorization: Bearer` 头；截图走 `fetch → blob → objectURL` 展示。
 页面地址栏上的 `?token=` 只在首屏播种一次 `sessionStorage`，随即被 `history.replaceState` 抹掉。
 
-### 限流
+### 限流与闸门
 
-- 每 isolate 每分钟 `FEEDBACK_RATE_LIMIT_PER_MIN`（当前 30），超了 **429 + `retry_after`**。
-- 每设备每小时 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（当前 20）；没带 `device_id` 的不计入。
+- 每 isolate 每分钟 `FEEDBACK_RATE_LIMIT_PER_MIN`（当前 30），超了 **429 + `retry_after`**（`scope:"per-isolate"`）。
+- 每设备每小时 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（当前 20），超了 **429**（`scope:"per-device"`）。
+- **缺 `device_id` 不再跳过限流**：改走更严的来源桶（按 CF `cf-connecting-ip` 的内存计数，
+  **不落 IP 入库**），上限 `FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR`（默认 5）与设备上限取较小值；
+  超限 **429**（`scope:"no-device"`）。
+- **独立日闸门 + paused 检查**（写库前读 D1）：
+  - `gate.paused=1`（遥测存储闸门）→ **503 `gate_paused`**；
+  - 反馈独立计数复用 `gate` 表的独立行 `day = "feedback:YYYY-MM-DD"`（与 `/api/send` 的日闸门互不挤占），
+    每日上限 `FEEDBACK_GATE_PER_DAY`（默认 500）→ 超出 **429 `scope:"daily-gate"` + `Retry-After`（到次日 UTC 00:00 的秒数）**；
+  - 无需新表/新迁移（复用现有 `gate` 表）。
+- 通道总开关 `FEEDBACK_ENABLED`（默认开；`0`/`false`/`off` 关闭 → 503 `feedback_disabled`）。
+
+### 保留期清理（反馈里的 PII）
+
+- 反馈正文含姓名/邮箱/联系方式/描述，截图含用户界面，均按 **90 天**保留期处理
+  （`FEEDBACK_RETENTION_DAYS`，默认 90，与隐私承诺一致）。
+- cron 每日清理调用 `cleanupFeedback`：删 `feedbacks` 超期行与对应 `feedback_screenshots`
+  （有 `FEEDBACK_BUCKET` 时尽力先删 R2 对象，再分批删 D1 行）；表未迁移时不影响 events 聚合/存储闸门。
+- ⚠️ **默认保守 = dry-run 只计数不删除**：`FEEDBACK_RETENTION_DELETE` 未置 `"1"` 时只打日志。
+  **真正删除生产反馈 PII 属于 owner 决策**：确认保留期阈值与影响后再配置 `FEEDBACK_RETENTION_DELETE = "1"` 启用；
+  未启用前 `feedback_retention_days` / `feedback_cleanup_delete_enabled` 会在 `/healthz` 如实暴露。
 
 ### 迁移
 
@@ -238,6 +268,7 @@ npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migratio
 ```
 
 该迁移**幂等**（全是 `CREATE TABLE/INDEX IF NOT EXISTS`），可重复执行；新库直接跑 `schema.sql` 即可。
+反馈闸门复用现有 `gate` 表（`feedback:<day>` 行），**不需要新迁移**。
 
 ## ⚠️ 部署后客户端必须改（否则全部 401）
 
@@ -271,8 +302,12 @@ npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migratio
 | `backlog_limit_rows` / `backlog_limit_source` | 存储闸门阈值（行数）及其来源（`config`/`legacy`/`default`） |
 | `backlog_rows` | 当前**超期未清**的行数（存储闸门的真实判据） |
 | `store_mb` / `store_mb_source` | 库占用（MB）与来源（`page_count`/`estimated`/`unavailable`） |
-| `feedback_enabled` | 应用内反馈通道是否开启（当前恒为 `true`） |
-| `feedback_today` / `feedback_total` | 今日 / 累计反馈条数（只读观测；表还没迁移时报 0，不让 healthz 挂掉） |
+| `feedback_enabled` | 应用内反馈通道是否开启（由 `FEEDBACK_ENABLED` 决定，默认 `true`） |
+| `feedback_today` / `feedback_total` / `feedback_open` | 今日 / 累计 / 待处理（`status='open'`）反馈条数（只读观测；表还没迁移时报 0，不让 healthz 挂掉） |
+| `feedback_gate_count` / `feedback_gate_limit` | 反馈独立日闸门今日已受理数 / 上限（`FEEDBACK_GATE_PER_DAY`） |
+| `feedback_gate_paused` | 反馈通道是否因存储闸门 `paused=1` 停收 |
+| `feedback_retention_days` | 反馈/截图保留天数（默认 90） |
+| `feedback_cleanup_delete_enabled` | cron 是否真正执行反馈删除（`false` = 仅 dry-run 计数，owner 确认后才置 `1`） |
 
 ⚠️ **`store_limit_mb` 字段已移除** —— 它回显的是一个**从来没生效过**的「MB 预算」
 （旧的 `GATE_STORE_MAX_MB` 从未被代码用来判过），留着只会让运维以为有存储预算在把关。
@@ -368,6 +403,10 @@ cp wrangler.toml.example wrangler.local.toml  # 填 account_id / database_id（�
 npm run db:init:local       # 建本地库
 npm run dev                 # 起本地 Worker
 npm run db:query:local -- "SELECT COUNT(*) FROM events"
+
+# 离线检查/单测（不需要 CF 凭据或生产访问；node:sqlite 内存 D1）
+npm run check                 # tsc --noEmit
+npm test                      # node --experimental-transform-types --test ...
 ```
 
 ⚠️ **本地开发要用 `--config wrangler.local.toml`**：
@@ -406,13 +445,13 @@ npx wrangler dev --local --port 8788 --compatibility-date 2026-07-21 --config wr
 
 ## 还没做完的
 
-- [ ] `/api/export` CSV（第二阶段）
+- [ ] `/api/export` 明细 CSV（第二阶段；**反馈 CSV `/api/export/feedbacks` 已实现**）
 - [ ] 看板卡片细分（当前是通用表格，可按 metric/dim 渲染成卡片）
-- [ ] 单测（当前靠 curl 验收；计划书 §9 的 15 条判据）
 - [ ] zone 级 Bot/WAF 例外配置（若「部署后必做」第 2 条检测到 403）
-- [ ] 内网 GitLab 仓库 + 独立 CI/Environment
-- [ ] 把「契约正本新增的 401/413/429 语义 + X-Ingest-Key」回写进
-      `ai-robot-backup-checker-feedback` 的计划书（当前正本里还没有这些内容）
+- [ ] 内网 GitLab 仓库整体迁移 + 独立 Environment（接收端 CI 已加 `telemetry-ci.yml`）
+- [ ] 反馈保留期**生产真删**需 owner 确认阈值后启用 `FEEDBACK_RETENTION_DELETE=1`（代码默认 dry-run）
+- [ ] `device_version` 表清理规则（只写不读，待 owner 决定是否清 90 天无事件设备）
+- [ ] 新配置项 `FEEDBACK_*` 需 owner 在部署配置中确认取值（尤其 `FEEDBACK_GATE_PER_DAY` 与保留期开关）
 
 ## 六个容易踩的点
 
