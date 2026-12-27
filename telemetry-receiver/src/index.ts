@@ -1550,16 +1550,33 @@ async function rollupAndCleanup(env: Env) {
   const retention = requirePositiveInt(env, "RETENTION_DAYS");
   const backlog = resolveBacklogLimit(env);
 
-  // 1) 聚合：UPSERT 覆盖写，可重跑
-  //    先回填 device_version（"by_device_max" 口径的前提），再补标历史 stale，最后算指标
+  // 1) 聚合：窗口内按 metric/day 覆盖重建（先删旧行再写新聚合），可重跑
+  //    先回填 device_version（"by_device_max" 口径的前提），再补标历史 stale，最后算指标。
+  //
+  //    ⚠️ 只 UPSERT 会留下「已消失维度」的幽灵行：设备升级后 by_device_max 的旧版本桶、
+  //    身份姓名/邮箱变更后的旧维度桶都会永久残留（旧行没人更新，新行另开一条）。
+  //    因此把「删除本次重算窗口内的旧 rollup + 插入新聚合」放进同一个 D1 batch（事务）：
+  //    - 只删 day >= date('now','-8 days') 的窗口内行，窗口外历史 rollup 原样保留；
+  //    - 只删本 cron 会重算的 metric 集合（固定指标 + feature_*），其它行不受影响；
+  //    - 删除与插入同事务：失败会回滚保留旧快照，重跑幂等。
   await backfillDeviceVersion(env);
   await markVersionBelowMax(env);
-  for (const sql of rollupSql(env)) {
-    await env.DB.prepare(
-      `INSERT INTO daily_rollup (day, metric, dim, value) ${sql}
-       ON CONFLICT(day, metric, dim) DO UPDATE SET value = excluded.value`,
-    ).run();
-  }
+  const windowStartDay = `-${ROLLUP_WINDOW_DAYS} days`;
+  const rollupStatements = [
+    env.DB.prepare(
+      `DELETE FROM daily_rollup
+        WHERE day >= date('now', ?1)
+          AND (metric IN ('dau','new_users','events','err','user_login','user_name','user_email','stale','below_max','version')
+               OR metric LIKE 'feature_%')`,
+    ).bind(windowStartDay),
+    ...rollupSql(env).map((sql) =>
+      env.DB.prepare(
+        `INSERT INTO daily_rollup (day, metric, dim, value) ${sql}
+         ON CONFLICT(day, metric, dim) DO UPDATE SET value = excluded.value`,
+      ),
+    ),
+  ];
+  await env.DB.batch(rollupStatements);
 
   // 2) 清理：分批删（删除也计写额度，一次删太多会撞执行时限）
   for (let i = 0; i < 40; i++) {

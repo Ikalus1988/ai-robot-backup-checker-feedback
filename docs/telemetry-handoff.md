@@ -1,5 +1,29 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.23 变更（2026-12-27，cron rollup 窗口内覆盖重建：修复 `by_device_max` 升级后旧版本桶幽灵行）**：
+> 旧实现把 rollup 结果逐条 `INSERT ... ON CONFLICT DO UPDATE`，只更新**本次仍产出的** `(day,metric,dim)`，
+> 从不删除窗口内已不再产出的维度键。设备从 6.1.0 升级到 6.2.0 后重跑 cron，同一天 `version` 维度会同时
+> 残留 `6.1.0=1` 与 `6.2.0=1`（历史版本分布虚高、与 `by_device_max` 口径及实时查询长期不一致）；
+> 身份维度（`user_name`/`user_email` 改名、事件删除/清洗）等场景同样会留下无法消失的幽灵行。
+> - **修复（`telemetry-receiver/src/index.ts` `rollupAndCleanup`）**：把 rollup 写入改为**窗口内按 metric/day
+>   覆盖重建**——在同一个 D1 `batch`（事务）里先用一条 `DELETE` 删除重算窗口内本次会重算的 metric 旧行
+>   （固定指标 `dau / new_users / events / err / user_login / user_name / user_email / stale / below_max / version`
+>   + `feature_%`），再执行各聚合 SQL 写入新结果（保留 `ON CONFLICT DO UPDATE` 兜底）。
+>   窗口边界与 rollup 聚合口径一致：`day >= date('now','-8 days')`；**窗口外历史 rollup 原样保留、不删除**。
+>   删除与插入同事务：失败回滚保留旧快照，成功与连续重跑均幂等（同一输入行集合完全一致）。
+>   版本聚合仍按 `raw` / `by_device_max` 两种口径生成（`raw` 仍按事件自带 `app_version` 分桶），
+>   其它 metric 的去重/分组口径、清理顺序（rollup 先于 events/first_seen/身份维度清理）、live 今日查询与
+>   保留期清理语义均不变；未移除任何已有维度键与 API 行为。
+> - **测试（正 + 负，防假绿）**：新增 `test/rollup-rebuild.test.ts`，用 `node:sqlite` 真实 D1 调用两次
+>   `worker.scheduled` 并断言 `daily_rollup` 最终行集合（不只看 SQL 文本）：
+>   ① 旧码复现：设备 6.1.0 昨天有事件 → 首次 cron 只 `6.1.0=1`；`device_version` 改 6.2.0 再跑 cron，
+>   旧实现同时留下 `6.1.0=1` 与 `6.2.0=1`（旧红），修复后仅 `6.2.0=1` 且 SUM=1；
+>   ② 正向：连续重跑结果完全一致（幂等），升级 + `user_name` 变更后旧版本/旧姓名维度消失、
+>   `dau/events/feature_*/user_email` 不回归，更新后再次重跑仍幂等；
+>   ③ 反向：30 天前窗口外旧日期 rollup 行原样保留不被删；`raw` 口径仍按事件 `app_version` 分桶且不采用
+>   `device_version` 最大值。已纳入 `npm test`；`npm run check` + `npm test` 全绿。
+> - 未部署、不改生产数据、不改变 live 今日查询口径与其它链路。
+
 > **v1.22 变更（2026-12-27，`/api/send` 副作用顺序修复：非法 tag / 429 / 204 / paused 不再写 `device_version`）**：
 > 旧实现把 `resolveStaleExe`（每次主键点查 `device_version`，首见/升级时 INSERT/UPDATE）放在 tag 校验、
 > 单设备限流、日闸门/`overBudget`/`paused` 判断之前，导致非法 tag 返回 400 或闸门返回 204 时仍写

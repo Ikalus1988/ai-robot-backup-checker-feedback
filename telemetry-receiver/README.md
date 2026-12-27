@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.22**，含 `/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.23**，含 cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -314,6 +314,18 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 - `/healthz` 以只读字段暴露：`device_version_retention_days`、
   `device_version_cleanup_candidates`、`device_version_oldest_updated_at`（候选最老 `updated_at`，无候选为 `null`）、
   `device_version_cleanup_delete_enabled`（默认 `false`）。
+
+### cron rollup 窗口覆盖重建（v1.23）
+
+- 根因：旧实现只对 rollup 结果做 `INSERT ... ON CONFLICT DO UPDATE`，从不删除窗口内已不再产出的 `(day, metric, dim)`，
+  设备升级后 `by_device_max` 会同时残留旧版本桶与新版本桶（身份改名等维度消失场景同理）。
+- 修复：`rollupAndCleanup` 在同一个 D1 `batch`（事务）里**先删除重算窗口内本次会重算的 metric 旧行再写入新聚合**
+  （固定指标 `dau / new_users / events / err / user_login / user_name / user_email / stale / below_max / version`
+  + `feature_%`），窗口边界与聚合口径一致为 `day >= date('now','-8 days')`；窗口外历史 rollup 不删除。
+  删除 + 插入同事务，失败回滚保留旧快照，连续重跑幂等。`raw` / `by_device_max` 版本口径、其它 metric 语义、
+  清理顺序（rollup 先于 events/first_seen/身份维度清理）与 live 今日查询均不变。
+- 测试：`test/rollup-rebuild.test.ts` 真实执行两次 `worker.scheduled` 并断言 `daily_rollup` 行集合（升级后只留
+  `6.2.0=1`、连续重跑幂等、窗口外旧日期保留、身份维度变更清旧桶、`raw` 口径不回归），已纳入 `npm test`。
 
 ### 迁移
 
