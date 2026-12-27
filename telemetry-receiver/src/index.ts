@@ -30,8 +30,7 @@ import {
   handleFeedbackPatch,
   handleFeedbackScreenshot,
   handleFeedbackExport,
-  feedbackCountsByEmail,
-  feedbackCountsByName,
+  feedbackCountsByKey,
   cleanupFeedback,
   feedbackGateDayKey,
   resolveFeedbackEnabled,
@@ -1049,13 +1048,10 @@ async function handleDashboard(req: Request, url: URL, env: Env) {
     .join("");
 
   // 身份明细（已登录用户一览 + 最近事件明细）。
-  // ⚠️ 反馈数统计查 feedbacks 表：迁移还没跑时该表不存在 —— 那两个函数内部已兜底成空表，
+  // ⚠️ 反馈数统计查 feedbacks 表：迁移还没跑时该表不存在 —— 函数内部已兜底成空表，
   //    看板不会因为「表还没建」整个 500。
-  const [fbByEmail, fbByName] = await Promise.all([
-    feedbackCountsByEmail(env),
-    feedbackCountsByName(env),
-  ]);
-  const identity = await loadIdentity(env, fbByEmail, fbByName);
+  const fbByKey = await feedbackCountsByKey(env);
+  const identity = await loadIdentity(env, fbByKey);
   const identityHtml = renderIdentityHtml(identity.users, identity.recent);
 
   const html = renderDashboardHtml({ overviewBody: body, identityHtml, today });

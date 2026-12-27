@@ -14,7 +14,7 @@
  * ⚠️ 这里的所有用户输入（姓名、邮箱、标题、描述）都必须转义后再拼进 HTML。
  */
 
-import { escapeHtml, compareVersions } from "./util.ts";
+import { escapeHtml, compareVersions, IDENTITY_UKEY_SQL } from "./util.ts";
 
 export interface DashboardEnv {
   DB: D1Database;
@@ -22,9 +22,9 @@ export interface DashboardEnv {
 
 /** 测试流量口径：device_id 首段全零的是测试设备，不进看板（与上报链路同一口径）。 */
 const TEST_DEVICE_EXCLUDE = "device_id NOT LIKE '0000%'";
-const IDENTITY_WHERE = `(user_name <> '' OR user_email <> '') AND ${TEST_DEVICE_EXCLUDE}`;
-/** 用户聚合键：邮箱小写优先，没有邮箱退到姓名小写（契约口径）。 */
-const UKEY = `CASE WHEN user_email <> '' THEN 'e:' || lower(user_email) ELSE 'n:' || lower(user_name) END`;
+const IDENTITY_WHERE = `(user_id <> '' OR user_name <> '' OR user_email <> '') AND ${TEST_DEVICE_EXCLUDE}`;
+/** 用户聚合键：优先 user_id；缺失时退到邮箱小写、再退到姓名小写（与反馈统计同一口径）。 */
+const UKEY = IDENTITY_UKEY_SQL;
 
 export interface IdentityUserRow {
   key: string;
@@ -56,8 +56,7 @@ interface ComboRow { ukey: string; user_name: string; user_email: string; events
 /** 拉「用户身份与使用明细」的两张表数据。 */
 export async function loadIdentity(
   env: DashboardEnv,
-  feedbackCountsByEmail: Map<string, number>,
-  feedbackCountsByName: Map<string, number>,
+  feedbackCountsByKey: Map<string, number>,
 ): Promise<{ users: IdentityUserRow[]; recent: RecentEventRow[] }> {
   const combos = await env.DB.prepare(
     `SELECT ${UKEY} AS ukey, user_name, user_email, COUNT(*) AS events,
@@ -142,10 +141,8 @@ export async function loadIdentity(
   }
 
   for (const u of users.values()) {
-    const ek = u.email ? `e:${u.email.toLowerCase()}` : "";
-    const nk = `n:${u.name.toLowerCase()}`;
-    u.feedbacks = (ek ? feedbackCountsByEmail.get(u.email.toLowerCase()) ?? 0 : 0)
-      + (feedbackCountsByName.get(u.name.toLowerCase()) ?? 0);
+    // 单一聚合键直接取值：同一用户的 name+email 只算一次，不会按邮箱+姓名重复相加。
+    u.feedbacks = feedbackCountsByKey.get(u.key) ?? 0;
   }
 
   const sorted = Array.from(users.values()).sort((a, b) => b.lastTs - a.lastTs);
@@ -192,8 +189,8 @@ export function renderIdentityHtml(users: IdentityUserRow[], recent: RecentEvent
 
   return `
 <section class="card">
-  <h2>已登录用户一览<span class="muted">（按用户聚合：邮箱小写优先，无邮箱退姓名小写）</span></h2>
-  <p class="muted">共 ${users.length} 位登录用户。「反馈数」按提交邮箱/姓名关联 feedbacks 表。</p>
+  <h2>已登录用户一览<span class="muted">（按用户聚合：优先 user_id，缺失按邮箱小写/姓名小写）</span></h2>
+  <p class="muted">共 ${users.length} 位登录用户。「反馈数」按同一用户键关联 feedbacks 表（优先 user_id，缺失按邮箱/姓名兜底）。</p>
   <div class="scroll">
   <table>
     <thead><tr>

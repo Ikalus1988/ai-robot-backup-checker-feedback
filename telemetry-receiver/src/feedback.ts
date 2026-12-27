@@ -24,6 +24,7 @@ import {
   clampChars,
   timingSafeEqual,
   readBodyLimited,
+  IDENTITY_UKEY_SQL,
 } from "./util.ts";
 import { resolveOptionalBearerUserId } from "./auth.ts";
 
@@ -873,33 +874,24 @@ export async function handleFeedbackExport(req: Request, env: FeedbackEnv): Prom
   });
 }
 
-/** 看板「用户一览」用：按邮箱（小写优先）聚合反馈数。 */
-export async function feedbackCountsByEmail(env: FeedbackEnv): Promise<Map<string, number>> {
+/**
+ * 看板「用户一览」用：按统一身份键聚合反馈数（与 dashboard 的 UKEY 同一口径）。
+ * 优先 user_id；缺失时退到小写邮箱、再退到小写姓名。
+ * ⚠️ 一次 GROUP BY 只产出一个键：同一行同时有 name+email 只计 1，
+ *    同名不同邮箱也不会串。
+ */
+export async function feedbackCountsByKey(env: FeedbackEnv): Promise<Map<string, number>> {
   const map = new Map<string, number>();
   try {
     const r = await env.DB.prepare(
-      `SELECT lower(user_email) AS ek, COUNT(*) AS c FROM feedbacks
-        WHERE user_email <> '' GROUP BY lower(user_email)`,
-    ).all<{ ek: string; c: number }>();
-    for (const row of r.results ?? []) map.set(row.ek, Number(row.c));
+      `SELECT ${IDENTITY_UKEY_SQL} AS ukey, COUNT(*) AS c FROM feedbacks
+        WHERE user_id <> '' OR user_email <> '' OR user_name <> ''
+        GROUP BY ukey`,
+    ).all<{ ukey: string; c: number }>();
+    for (const row of r.results ?? []) map.set(row.ukey, Number(row.c));
   } catch (err) {
     // ⚠️ feedbacks 表可能还没迁移（先部署代码后建表的窗口期）——
     //    这时看板不能整个挂掉，退化成「反馈数 0」即可。
-    console.error("[feedback] 反馈数统计失败（表可能尚未创建）：", err instanceof Error ? err.message : err);
-  }
-  return map;
-}
-
-/** 看板「用户一览」用：按姓名（小写）聚合反馈数（没填邮箱的用户靠它关联）。 */
-export async function feedbackCountsByName(env: FeedbackEnv): Promise<Map<string, number>> {
-  const map = new Map<string, number>();
-  try {
-    const r = await env.DB.prepare(
-      `SELECT lower(user_name) AS nk, COUNT(*) AS c FROM feedbacks
-        WHERE user_name <> '' GROUP BY lower(user_name)`,
-    ).all<{ nk: string; c: number }>();
-    for (const row of r.results ?? []) map.set(row.nk, Number(row.c));
-  } catch (err) {
     console.error("[feedback] 反馈数统计失败（表可能尚未创建）：", err instanceof Error ? err.message : err);
   }
   return map;
