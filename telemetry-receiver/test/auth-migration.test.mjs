@@ -3,10 +3,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { applySqlToSqlite } from "../scripts/d1-migrate.mjs";
 
 const authTablesSql = fs.readFileSync(path.resolve("migrations/2026-12-25-add-auth-tables.sql"), "utf8");
 const userIdColsSql = fs.readFileSync(path.resolve("migrations/2026-12-25-add-user-id-columns.sql"), "utf8");
 const schemaSql = fs.readFileSync(path.resolve("schema.sql"), "utf8");
+
+function cols(db, table) {
+  return db.prepare(`PRAGMA table_info('${table}')`).all().map((c) => c.name);
+}
 
 test("账号底座迁移幂等建出 4 张表且重复执行不丢数据", () => {
   const db = new DatabaseSync(":memory:");
@@ -28,18 +33,25 @@ test("账号底座迁移幂等建出 4 张表且重复执行不丢数据", () =>
   }
 });
 
-test("旧库补列迁移给 events 和 feedbacks 增加 user_id，且新库 schema 已内置", () => {
+test("旧库补列迁移给 events 和 feedbacks 增加 user_id，且可重复执行；新库 schema 已内置", () => {
   const oldDb = new DatabaseSync(":memory:");
   try {
     oldDb.exec(`
       CREATE TABLE events (id INTEGER PRIMARY KEY, event_id TEXT, device_id TEXT, name TEXT, ts INTEGER, recv_ts INTEGER);
       CREATE TABLE feedbacks (feedback_id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER);
     `);
-    oldDb.exec(userIdColsSql);
-    const evCols = oldDb.prepare("PRAGMA table_info('events')").all().map((c) => c.name);
-    const fbCols = oldDb.prepare("PRAGMA table_info('feedbacks')").all().map((c) => c.name);
+    const first = applySqlToSqlite(oldDb, userIdColsSql);
+    assert.deepEqual(first.applied.sort(), ["events.user_id", "feedbacks.user_id"]);
+    const evCols = cols(oldDb, "events");
+    const fbCols = cols(oldDb, "feedbacks");
     assert.ok(evCols.includes("user_id"));
     assert.ok(fbCols.includes("user_id"));
+
+    // 重复执行：已存在列逐表跳过，不报错、不阻断另一张表
+    const second = applySqlToSqlite(oldDb, userIdColsSql);
+    assert.deepEqual(second.applied, []);
+    assert.deepEqual(second.skipped.sort(), ["events.user_id", "feedbacks.user_id"]);
+    assert.ok(oldDb.prepare("PRAGMA table_info('events')").all().length > 0);
   } finally {
     oldDb.close();
   }
@@ -47,11 +59,30 @@ test("旧库补列迁移给 events 和 feedbacks 增加 user_id，且新库 sche
   const freshDb = new DatabaseSync(":memory:");
   try {
     freshDb.exec(schemaSql);
-    const evCols = freshDb.prepare("PRAGMA table_info('events')").all().map((c) => c.name);
-    const fbCols = freshDb.prepare("PRAGMA table_info('feedbacks')").all().map((c) => c.name);
-    assert.ok(evCols.includes("user_id"));
-    assert.ok(fbCols.includes("user_id"));
+    assert.ok(cols(freshDb, "events").includes("user_id"));
+    assert.ok(cols(freshDb, "feedbacks").includes("user_id"));
   } finally {
     freshDb.close();
+  }
+});
+
+test("补列迁移：一张表已有 user_id 时不报错、不阻断另一张表补列", () => {
+  // events 已有 user_id，feedbacks 缺列
+  for (const existing of ["events", "feedbacks"]) {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(`
+        CREATE TABLE events (id INTEGER PRIMARY KEY, event_id TEXT, device_id TEXT, name TEXT, ts INTEGER, recv_ts INTEGER);
+        CREATE TABLE feedbacks (feedback_id TEXT PRIMARY KEY, title TEXT, created_at INTEGER, updated_at INTEGER);
+      `);
+      db.exec(`ALTER TABLE ${existing} ADD COLUMN user_id TEXT NOT NULL DEFAULT ''`);
+      const result = applySqlToSqlite(db, userIdColsSql);
+      assert.deepEqual(result.applied, [`${existing === "events" ? "feedbacks" : "events"}.user_id`]);
+      assert.deepEqual(result.skipped, [`${existing}.user_id`]);
+      assert.ok(cols(db, "events").includes("user_id"));
+      assert.ok(cols(db, "feedbacks").includes("user_id"));
+    } finally {
+      db.close();
+    }
   }
 });
