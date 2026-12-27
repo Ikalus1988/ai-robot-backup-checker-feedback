@@ -14,9 +14,10 @@ test("反馈迁移建出两张表且字段齐全", () => {
   const db = new DatabaseSync(":memory:");
   db.exec(migration);
   assert.ok(columns(db, "feedbacks").includes("feedback_id"));
+  assert.ok(columns(db, "feedbacks").includes("user_id"), "feedbacks 缺列 user_id（feedback.ts INSERT 需要）");
   for (const col of [
     "device_id", "kind", "title", "description", "contact", "reporter",
-    "user_name", "user_email", "app_version", "os_info", "page", "last_error",
+    "user_name", "user_email", "user_id", "app_version", "os_info", "page", "last_error",
     "screenshot_cnt", "status", "admin_note", "created_at", "updated_at",
   ]) {
     assert.ok(columns(db, "feedbacks").includes(col), `feedbacks 缺列 ${col}`);

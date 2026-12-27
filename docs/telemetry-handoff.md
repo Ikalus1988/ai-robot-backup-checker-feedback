@@ -1,5 +1,29 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.21 变更（2026-12-27，旧库迁移链修复：`feedbacks.user_id`、幂等补列、文档顺序与集成测试）**：
+> - **旧库固定升级顺序**（README 与本文统一）：
+>   `migrations/2026-12-25-add-auth-tables.sql` → `migrations/2026-12-25-add-user-identity.sql` →
+>   `migrations/2026-12-25-add-feedback.sql` → `migrations/2026-12-25-add-user-id-columns.sql`。
+>   全部迁移文件均被引用；示例命令统一用绑定名 `--db DB` / `wrangler d1 execute DB`
+>   （禁止写库名 `telemetry-db`，否则 `--config` 被忽略、可能误打生产库）；测试环境显式
+>   `--config wrangler.test.toml`，生产环境 `--config wrangler.local.toml`。
+> - **schema/迁移一致**：`migrations/2026-12-25-add-feedback.sql` 的 `feedbacks` 补上
+>   `user_id TEXT NOT NULL DEFAULT ''`（与 `schema.sql`、`src/feedback.ts` 的 INSERT 一致）；
+>   旧库此前已跑过旧版 add-feedback 时，由第 4 条 `migrations/2026-12-25-add-user-id-columns.sql` 幂等补列。
+> - **幂等补列**：新增迁移助手 `telemetry-receiver/scripts/d1-migrate.mjs`。SQLite 的
+>   `ALTER TABLE ADD COLUMN` 不支持 `IF NOT EXISTS`；助手按固定顺序应用迁移，并在每条 ALTER 前对
+>   对应表查 `pragma_table_info`：列已存在则跳过（不报错、不阻断另一张表，`events` / `feedbacks` 互不影响）。
+> - **迁移链集成测试（正 + 负，防假绿）**：新增 `test/migration-chain.test.ts`：从旧 schema
+>   （无 feedback/user_id/auth 表）起始按固定顺序执行全部迁移后用真实 Worker 验证
+>   `POST /api/feedback` 带合法 Bearer 入库 `user_id`（含截图）、`GET /api/feedbacks` 200、
+>   `/api/auth/otp/send` 配置缺失 500 与成功路径 200 且写入 auth 表；旧库已存在缺 `user_id` 的
+>   `feedbacks` 表也能补列并保留旧数据；重复执行全部迁移不报错；新库仅 `schema.sql` 不迁移仍正常；
+>   漏跑任一迁移时迁移助手/Worker 报出清晰失败（缺 auth 表、`user_name`、`feedbacks`、`user_id`）；
+>   同时断言 README/本文的迁移文件顺序、绑定名 `DB`、测试配置且不再出现用库名 `telemetry-db` 执行迁移；
+>   `test/feedback-migration.test.mjs` 列断言补 `user_id`，`test/auth-migration.test.mjs` 覆盖
+>   逐表跳过/不阻断/重复幂等。均纳入 `npm test`。
+> - 未执行生产 D1 迁移/部署、不改生产数据、不改 auth/feedback 业务行为。
+
 > **v1.20 变更（2026-12-27，反馈 user_id 只认 Bearer + R2 截图原始字节/安全清理）**：
 > - **C3 反馈归属**：`POST /api/feedback` 的 `user_id` **只取有效 Bearer 解析出的 verified user_id**；
 >   请求体里的 `user_id` 属客户端自报，一律不再信任。匿名/无效/吊销/过期/封禁 token 时忽略 body `user_id`
@@ -446,11 +470,16 @@ SELECT name, COUNT(*) c FROM events WHERE name LIKE 'feature_%' AND ts >= strfti
 **部署骨架**：
 ```bash
 npm create cloudflare@latest -- telemetry-receiver   # Worker + TypeScript
-wrangler d1 create telemetry-db                      # database_id → wrangler.toml
-wrangler d1 execute telemetry-db --remote --file schema.sql
-# 已有库不要只跑上面的 IF NOT EXISTS；登录身份迁移必须单独执行：
-wrangler d1 execute telemetry-db --remote --file migrations/2026-12-25-add-user-identity.sql
-npx wrangler deploy                                  # → https://telemetry-receiver.<子域>.workers.dev
+wrangler d1 create telemetry-db                      # database_id → wrangler.local.toml（真实库标识不入库）
+npx wrangler d1 execute DB --remote --config wrangler.local.toml --file schema.sql
+# 已有库不要只跑上面的 IF NOT EXISTS；按 README「现有 D1 的迁移与上线顺序」固定顺序执行：
+#   migrations/2026-12-25-add-auth-tables.sql
+#   migrations/2026-12-25-add-user-identity.sql
+#   migrations/2026-12-25-add-feedback.sql
+#   migrations/2026-12-25-add-user-id-columns.sql
+node scripts/d1-migrate.mjs --remote --config wrangler.local.toml --db DB
+# 测试库把 --config 换成 wrangler.test.toml；参数必须是绑定名 DB，不要写库名 telemetry-db。
+npx wrangler deploy --config wrangler.local.toml     # → https://telemetry-receiver.<子域>.workers.dev
 ```
 
 > ⚠️ **本节已被实现取代（2026-10-28）**：接收端**已实现并上线**，

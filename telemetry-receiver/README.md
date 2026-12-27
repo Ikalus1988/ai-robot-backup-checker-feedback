@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.19**，含 OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.21**，含旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -32,7 +32,8 @@
 | `wrangler.toml.example` | 部署用模板：复制成 `wrangler.local.toml` 后填真实 ID 再部署 |
 | `wrangler.local.toml` | **本地私有部署配置**（不入仓，`.gitignore` 已排除）：真实 `account_id` / `database_id`。部署与本地开发都用 `--config wrangler.local.toml` |
 | `schema.sql` | 全部表定义：遥测（`events` / `first_seen` / `daily_rollup` / `gate` / `device_version`）、反馈（`feedbacks` / `feedback_screenshots`）、账号（`users` / `verification_codes` / `auth_tokens` / `auth_rate_limits`） |
-| `migrations/` | 已有库的幂等/补列迁移（按日期命名；新库直接跑 `schema.sql` 即可） |
+| `migrations/` | 已有库的迁移（按日期命名；旧库按 README 固定顺序用 `scripts/d1-migrate.mjs` 执行；新库直接跑 `schema.sql` 即可） |
+| `scripts/d1-migrate.mjs` | D1 迁移助手：按固定顺序应用全部迁移；`ALTER ADD COLUMN` 逐表查 `pragma_table_info` 幂等跳过，不阻断另一张表 |
 | `src/index.ts` | 入口：上报主链路 + 路由分发 + 看板 + `/healthz` + cron 聚合/清理，零依赖（无框架、无 zod） |
 | `src/feedback.ts` | 应用内反馈：接收端（免用户 API Key）+ 闸门/限流 + 管理 API + CSV 导出 + 保留期清理 |
 | `src/auth.ts` / `src/auth-crypto.ts` | v6.37.0 账号认证、邮箱验证码、离线许可签发/验签 |
@@ -88,10 +89,20 @@ GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置
 
 ### 现有 D1 的迁移与上线顺序
 
-**不能只部署 Worker**，也不能只执行 `schema.sql` 的 `CREATE TABLE IF NOT EXISTS`。现有库必须先执行：
+**不能只部署 Worker**，也不能只执行 `schema.sql` 的 `CREATE TABLE IF NOT EXISTS`。旧库（无 `users` / `verification_codes` / `auth_tokens` / `auth_rate_limits`、无 `feedbacks` / `feedback_screenshots`、`events` 无 `user_id` / `user_name` / `user_email`）必须按以下固定顺序执行全部迁移（全部可重复执行）：
+
+1. `migrations/2026-12-25-add-auth-tables.sql` —— 建 `users` / `verification_codes` / `auth_tokens` / `auth_rate_limits`（`CREATE ... IF NOT EXISTS`）
+2. `migrations/2026-12-25-add-user-identity.sql` —— `events.user_name` / `events.user_email`
+3. `migrations/2026-12-25-add-feedback.sql` —— 建 `feedbacks`（含 `user_id`）/ `feedback_screenshots`（`CREATE ... IF NOT EXISTS`）
+4. `migrations/2026-12-25-add-user-id-columns.sql` —— `events.user_id`；`feedbacks.user_id` 已有则跳过（旧版 `add-feedback` 留下的表在这里补齐）
+
+推荐用迁移助手按上面的固定顺序一次执行（`ALTER TABLE ADD COLUMN` 不支持 `IF NOT EXISTS`，助手会在每条 ALTER 前对对应表先查 `pragma_table_info`：已存在列跳过、不报错，也不会阻断另一张表）：
 
 ```bash
-npx wrangler d1 execute telemetry-db --remote --file migrations/2026-12-25-add-user-identity.sql
+# 测试库：--config wrangler.test.toml 决定打到测试环境；参数必须是绑定名 DB，不能写库名 telemetry-db
+node scripts/d1-migrate.mjs --remote --config wrangler.test.toml --db DB
+# 生产库（owner 执行；先测试验收）
+node scripts/d1-migrate.mjs --remote --config wrangler.local.toml --db DB
 ```
 
 > ⚠️ **迁移「某个环境的库」时用绑定名 `DB`，别直接写库名**：
@@ -100,15 +111,17 @@ npx wrangler d1 execute telemetry-db --remote --file migrations/2026-12-25-add-u
 > `telemetry-db` 仍会打到**生产库**。要按环境选库，用**绑定名**：
 >
 > ```bash
-> npx wrangler d1 execute DB --remote --config wrangler.test.toml --file migrations/2026-12-25-add-user-identity.sql
+> npx wrangler d1 execute DB --remote --config wrangler.test.toml --file migrations/2026-12-25-add-auth-tables.sql
 > ```
+
+只跑单个迁移文件：`node scripts/d1-migrate.mjs --remote --config wrangler.local.toml --db DB --file migrations/<文件名>`；只含 `CREATE ... IF NOT EXISTS` 的 `migrations/2026-12-25-add-auth-tables.sql` / `migrations/2026-12-25-add-feedback.sql` 也可直接 `npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migrations/<文件名>`（`migrations/2026-12-25-add-user-identity.sql` / `migrations/2026-12-25-add-user-id-columns.sql` 含裸 `ADD COLUMN`，请走迁移助手以保证幂等）。
 
 严格按以下顺序上线：
 
-1. 测试库执行迁移并部署测试 Worker，完成验收。
-2. 生产 D1 执行迁移。
+1. 测试库执行上面的全部迁移（`--config wrangler.test.toml --db DB`）并部署测试 Worker，完成验收。
+2. 生产 D1 执行上面的全部迁移（`--config wrangler.local.toml --db DB`，owner 执行）。
 3. 部署生产 Worker。
-4. 验证 `user_login` 返回 200、D1 两列有值、看板出现身份指标。
+4. 验证 `POST /api/feedback` 带 Bearer 能入库 `user_id`、`GET /api/feedbacks` 200、`/api/auth/otp/send` 非缺表 503，`user_login` 返回 200、D1 身份列有值、看板出现身份指标。
 5. 发布携带登录身份的新客户端。旧客户端的匿名事件不受影响；新客户端若先发布，`user_login` 会被旧 Worker 以 `bad_name` 丢弃。
 
 **本仓新增的例外（契约正本已于 v3.4 覆盖，实施方 B 必须配合）**：
@@ -299,11 +312,7 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 
 ### 迁移
 
-```bash
-npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migrations/2026-12-25-add-feedback.sql
-```
-
-该迁移**幂等**（全是 `CREATE TABLE/INDEX IF NOT EXISTS`），可重复执行；新库直接跑 `schema.sql` 即可。
+既有库统一按上面「现有 D1 的迁移与上线顺序」执行全部 4 条迁移（`add-auth-tables` → `add-user-identity` → `add-feedback` → `add-user-id-columns`；用 `node scripts/d1-migrate.mjs --remote --config wrangler.test.toml --db DB` 或 `wrangler.local.toml`，幂等可重复执行）。`add-feedback.sql` 建出的 `feedbacks` 已含 `user_id`；旧库若已跑过旧版 `add-feedback.sql`，由 `add-user-id-columns.sql` 的幂等补列补上。新库直接跑 `schema.sql` 即可，不需要迁移。
 反馈闸门复用现有 `gate` 表（`feedback:<day>` 行），**不需要新迁移**。
 
 ## 账号认证 OTP：并发原子限流口径（v1.19）
@@ -426,8 +435,8 @@ cp wrangler.toml.example wrangler.local.toml
 #       **公开版**，account_id / database_id 一律是占位符，真实值永远不进版本库。
 
 # 2) 建表（⚠️ 认准 local/remote 后缀，别建错库）
-npm run db:init:remote                 # 打到生产 D1（等价 wrangler d1 execute ... --remote --file schema.sql）
-npm run db:init:local                  # 只建到本地 miniflare 库（开发用）
+npm run db:init:remote                 # 打到生产 D1（绑定名 DB + wrangler.local.toml；等价 wrangler d1 execute DB --remote --config wrangler.local.toml --file schema.sql）
+npm run db:init:local                  # 只建到本地 miniflare 库（开发用；配置取自 wrangler.local.toml）
 
 # 3) 设置两个 secret（都不进 vars、不进仓库）
 wrangler secret put DASHBOARD_TOKEN    # 看板口令
