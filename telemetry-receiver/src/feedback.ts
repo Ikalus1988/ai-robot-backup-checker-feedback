@@ -284,6 +284,12 @@ export function validateFeedback(body: unknown, websiteIds: string[]): {
     notes.push(`客户端带了 ${rawShots.length} 张截图，超过 ${MAX_SHOTS} 张上限，只保留前 ${MAX_SHOTS} 张`);
   }
   for (const shot of rawShots.slice(0, MAX_SHOTS)) {
+    // 单张截图的元素本身可能是 null/字符串/数字/数组等畸形形态；
+    // 画面问题只跳过这一张并留备注，绝不能抛异常把整条反馈变成 503。
+    if (shot === null || typeof shot !== "object" || Array.isArray(shot)) {
+      notes.push("一张截图的格式非法（不是对象），已跳过（反馈正文已保留）");
+      continue;
+    }
     const s = shot as Record<string, unknown>;
     const name = cleanText(s.name, 120);
     const contentType = cleanText(s.content_type, 64);
@@ -891,9 +897,25 @@ export async function handleFeedbackScreenshot(
 }
 
 // ── CSV 导出 ─────────────────────────────────────────────────
+/**
+ * 中和 CSV 公式注入（OWASP CSV Injection）：
+ * 单元格以 = + - @ 开头（含前导空白/制表/换行/回车之后再跟这些前缀），
+ * 或直接以 \t \r \n 开头时，在单元格内容最前面加单引号 `'`，让表格软件按纯文本处理。
+ * 普通文本（含正常前导空格但非公式前缀）、数字、引号、逗号、换行内容保持原样。
+ */
+function neutralizeCsvFormula(s: string): string {
+  if (s.length === 0) return s;
+  const first = s[0];
+  if (/^[\s]*[=+\-@]/.test(s) || first === "\t" || first === "\r" || first === "\n") {
+    return "'" + s;
+  }
+  return s;
+}
+
 function csvCell(value: unknown): string {
   const s = value === null || value === undefined ? "" : String(value);
-  return `"${s.replace(/"/g, '""')}"`;
+  const safe = neutralizeCsvFormula(s);
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 export async function handleFeedbackExport(req: Request, env: FeedbackEnv): Promise<Response> {
