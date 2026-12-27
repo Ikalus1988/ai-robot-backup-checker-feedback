@@ -197,6 +197,7 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 | `description` | ✅ | 4000 字 |
 | `contact` / `reporter` | | 40 / 64 字 |
 | `user_name` / `user_email` | | 24 / 64 字（已登录时的独立字段） |
+| `user_id` | | 32 字；**仅有效 Bearer 关联，请求体里的 `user_id` 会被忽略**（见下） |
 | `app_version` / `os_info` / `page` | | 32 / 64 / 64 字 |
 | `last_error` | | 2000 字 |
 | `created_at` | | 客户端时间字符串（服务端另存自己的接收时间用于排序） |
@@ -215,14 +216,25 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 ⚠️ **截图超限只跳那一张图，反馈正文 100% 保留**：单张超过 750KB、base64 不合法、类型不在
 `png/jpeg/webp` 列表里 → 跳过该图并把原因写进 `feedbacks.screenshot_note`，**绝不整条 500 掉**。
 
+### 登录态与 `user_id` 归属
+
+- `feedbacks.user_id` **只来自有效的 `Authorization: Bearer <access_token>`**（tokens 表校验未吊销、未过期、账号未封禁）。
+- 请求体里的 `user_id` 是客户端自报，**不受信任**：匿名、无效/吊销/过期 token 一律忽略并存空串 `''`；
+  有效 Bearer 且请求体带了不同 `user_id` 时，以 token 用户为准（不报 400，不阻断反馈）。
+- 匿名反馈免 `X-Ingest-Key` 主流程不变（仍 `201`，正文照存）。
+
 ### 存储
 
 - `feedbacks`：一条反馈一行（`feedback_id` 主键，状态 `open`/`in_progress`/`resolved`，
   `admin_note` 是管理员备注）。
 - `feedback_screenshots`：**元数据永远在 D1**（看板靠它列截图、给 `sid`），二进制默认也在 D1
   （`storage='d1'`，base64 存 `data_base64`；D1 单值上限 2MB，够用）。
-  若给 Worker 绑了 R2（`FEEDBACK_BUCKET`），二进制走 R2（`storage='r2'` + `object_key`），
-  D1 只留元数据。
+  若给 Worker 绑了 R2（`FEEDBACK_BUCKET`），写入前先把 base64 **解码为原始二进制字节**再 `put`
+  （`storage='r2'` + `object_key`，保留 `httpMetadata.contentType`），D1 只留元数据（`data_base64=''`）。
+- **读取**：R2 对象直接返回原始字节（带正确 `content-type` 与 `Cache-Control: private`），不再把
+  base64 ASCII 文本当图片。对 v1.20 之前误写入的历史 base64 文本对象做**可判别兼容**——仅当字节不是
+  任何允许图片（png/jpeg/webp）的魔数、整段是合法 base64 文本、且解码结果带允许图片魔数时才解码；
+  其余无法判别的历史坏对象原样返回（不做生产数据迁移）。
 
 ### 看板「用户反馈」页签与管理 API
 
@@ -261,8 +273,12 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 
 - 反馈正文含姓名/邮箱/联系方式/描述，截图含用户界面，均按 **90 天**保留期处理
   （`FEEDBACK_RETENTION_DAYS`，默认 90，与隐私承诺一致）。
-- cron 每日清理调用 `cleanupFeedback`：删 `feedbacks` 超期行与对应 `feedback_screenshots`
-  （有 `FEEDBACK_BUCKET` 时尽力先删 R2 对象，再分批删 D1 行）；表未迁移时不影响 events 聚合/存储闸门。
+- cron 每日清理调用 `cleanupFeedback`：删 `feedbacks` 超期行与对应 `feedback_screenshots`。
+  - **dry-run**：真实统计待删 R2 对象数（`r2_objects`，不再恒报 0），不删除任何行/对象。
+  - **真删**：先删 R2 对象，再分批删 D1 行。**任一 R2 `delete` 失败（或 R2 清单查询失败、存在 R2 元数据
+    但未绑定 `FEEDBACK_BUCKET`）时，本次整体跳过 D1 删除**，保留元数据待下次 cron 重试（R2 delete 幂等），
+    结果与 cron 日志暴露 `r2_failed` / `d1_cleanup_skipped`，绝不静默删 D1 留下孤儿对象。
+  - 未绑定 R2 且仅有 D1 截图时行为不变；表未迁移时不影响 events 聚合/存储闸门。
 - ⚠️ **默认保守 = dry-run 只计数不删除**：`FEEDBACK_RETENTION_DELETE` 未置 `"1"` 时只打日志。
   **真正删除生产反馈 PII 属于 owner 决策**：确认保留期阈值与影响后再配置 `FEEDBACK_RETENTION_DELETE = "1"` 启用；
   未启用前 `feedback_retention_days` / `feedback_cleanup_delete_enabled` 会在 `/healthz` 如实暴露。

@@ -1581,7 +1581,9 @@ async function rollupAndCleanup(env: Env) {
     const fbClean = await cleanupFeedback(env, { retentionDays: fbRetentionDays, dryRun: !fbDelete });
     console.log(
       `[feedback-cleanup] ${fbClean.dry_run ? "dry-run（未删除）" : "已删除"}：` +
-        `feedbacks=${fbClean.feedbacks} screenshots=${fbClean.screenshots} r2=${fbClean.r2_objects}` +
+        `feedbacks=${fbClean.feedbacks} screenshots=${fbClean.screenshots}` +
+        ` r2=${fbClean.r2_objects} r2_failed=${fbClean.r2_failed}` +
+        `${fbClean.d1_cleanup_skipped ? " d1_cleanup_skipped=1（保留 D1 元数据待重试）" : ""}` +
         `（保留 ${fbClean.retention_days} 天）`,
     );
   } catch (err) {
