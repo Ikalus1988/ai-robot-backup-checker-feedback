@@ -1,5 +1,28 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.24 变更（2026-12-27，C8 畸形截图元素不再 503 + C9 CSV 导出公式注入中和）**：
+> - **C8 畸形截图元素只跳图不丢正文**：`telemetry-receiver/src/feedback.ts` 的 `validateFeedback`
+>   在逐张校验截图前先判定元素是否为**非 null、非数组的对象**；`screenshots:[null]`、`[1]`、`["str"]`、`[[]]`、
+>   `[{}]` 或字段类型非法（如 `name:123` / `content_type:[]` / `data_base64:{}`）时，只跳过那一张、
+>   把原因写入 `feedbacks.screenshot_note`，反馈正文 `title`/`description` 等 100% 照常入库，
+>   `POST /api/feedback` 返回 `201`（不再抛 TypeError → 503 `server_error`）。
+>   坏图与好图混合时只保存合法截图且仍可通过截图端点按字节读取；单张 750KB、3 张、类型白名单、
+>   4MB 整包上限与正常截图保存行为不变。
+> - **C9 CSV 导出公式注入中和**：`csvCell` 在 CSV 双引号转义前做中和——单元格以 `=` / `+` / `-` / `@`
+>   开头（含前导空白/制表/换行/回车后再跟这些前缀），或直接以 `\t` / `\r` / `\n` 开头时，
+>   在最前面前置单引号 `'`，让 Excel/WPS 按纯文本处理，不再把 `=cmd|' /C calc'!A0` 之类当公式执行。
+>   标题/描述/提交人姓名/邮箱/联系人/应用版本/系统/页面/最近报错/管理员备注/设备 ID 与 `feedback_id`
+>   等**全部导出列**统一走 `csvCell`；普通文本、数字、引号、逗号、换行内容可原样还原，
+>   UTF-8 BOM 与 CRLF 行尾不变，导出列结构与看板展示不变。
+> - **测试（正 + 负，防假绿）**：扩展 `telemetry-receiver/test/feedback.test.ts`（已纳入 `npm test`）。
+>   旧代码复现失败：`screenshots:[null]` 返回 `503` 且正文未入库；危险字段导出为裸
+>   `=cmd|' /C calc'!A0` 等。修复后断言：各类畸形截图元素均 `201` 且查 DB `feedbacks.title/description`
+>   与 `screenshot_cnt=0`、`screenshot_note` 有跳过记录、截图表 0 行；坏图+好图混合时 DB 仅 1 张且
+>   截图端点字节等于原 PNG；CSV 解析断言危险列均以 `'` 中和且去前缀可还原，前导空白/换行/tab/
+>   全角空格后的公式前缀也被中和，普通前导空格文本与正常中文/引号/逗号/换行/数字保持原样，
+>   BOM/CRLF 仍在。`npm run check` 与 `npm test` 全绿。
+> - 未部署、不改生产数据、不改导出列/状态口径/截图限制与其它链路。
+
 > **v1.23 变更（2026-12-27，cron rollup 窗口内覆盖重建：修复 `by_device_max` 升级后旧版本桶幽灵行）**：
 > 旧实现把 rollup 结果逐条 `INSERT ... ON CONFLICT DO UPDATE`，只更新**本次仍产出的** `(day,metric,dim)`，
 > 从不删除窗口内已不再产出的维度键。设备从 6.1.0 升级到 6.2.0 后重跑 cron，同一天 `version` 维度会同时

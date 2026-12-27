@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.23**，含 cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.24**，含反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -233,6 +233,10 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 
 ⚠️ **截图超限只跳那一张图，反馈正文 100% 保留**：单张超过 750KB、base64 不合法、类型不在
 `png/jpeg/webp` 列表里 → 跳过该图并把原因写进 `feedbacks.screenshot_note`，**绝不整条 500 掉**。
+同样的口径也覆盖**畸形截图元素**：`screenshots` 数组中某张是 `null`、字符串、数字、数组，
+或缺少/写错 `name` / `content_type` / `data_base64` 字段类型时，只跳过这一张并记录备注，
+反馈正文照常 `201` 入库（旧实现会抛 TypeError 变成 `503 server_error`）。坏图与好图混合时，
+合法截图仍正常保存并可读取，`screenshot_cnt` 只统计实际保存的合法图数。
 
 ### 登录态与 `user_id` 归属
 
@@ -268,6 +272,12 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 | `PATCH /api/feedbacks/:feedback_id` | 更新 `status`（仅 `open`/`in_progress`/`resolved`）与 `admin_note` → `{ok:true,item}` |
 | `GET /api/feedbacks/:feedback_id/screenshots/:sid` | 图片二进制（`Content-Type` 正确、`Cache-Control: private`） |
 | `GET /api/export/feedbacks` | CSV（**UTF-8 BOM**，Excel 不乱码；含提交人、标题、描述、状态、版本、页面、时间） |
+
+**CSV 导出公式注入防护（v1.24）**：CSV 全部单元格在双引号转义前统一中和——以 `=` / `+` / `-` / `@`
+开头（含前导空白、制表、换行、回车后再跟这些前缀），或直接以制表/回车/换行开头的单元格，最前面前置
+单引号 `'`，避免 Excel/WPS 把用户提交的 `=cmd|' /C calc'!A0` 之类内容当公式执行；
+覆盖标题、描述、提交人姓名/邮箱、联系人、应用版本、系统、页面、最近报错、管理员备注、设备 ID 等所有列。
+普通文本、数字、引号、逗号、换行内容导出不变且可还原，UTF-8 BOM 与 CRLF 行尾保持不变。
 
 ⚠️ **口令绝不进图片 URL**：看板前端把口令存 `sessionStorage`，每次 `fetch` 带
 `Authorization: Bearer` 头；截图走 `fetch → blob → objectURL` 展示。
