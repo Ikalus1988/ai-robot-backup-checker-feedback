@@ -6,8 +6,8 @@
 >   新增总开关 `FEEDBACK_ENABLED`（默认开；`0`/`false`/`off` → `503 feedback_disabled`）。
 > - 写库前读 D1 `gate`：`gate.paused=1`（存储闸门）→ **`503 gate_paused`**，不写库；
 >   反馈独立日闸门复用 `gate` 表独立行 `day = "feedback:YYYY-MM-DD"`（与 `/api/send` 的日计数互不挤占，
->   **不需要新迁移**），超 `FEEDBACK_GATE_PER_DAY`（默认 **500**）→ **`429` `scope:"daily-gate"` + `Retry-After`（到次日 UTC 00:00 秒数）**。
-> - 限流：每 isolate `FEEDBACK_RATE_LIMIT_PER_MIN`（30）；每设备 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（20）；
+>   **不需要新迁移**），超 `FEEDBACK_GATE_PER_DAY`（默认 **100**）→ **`429` `scope:"daily-gate"` + `Retry-After`（到次日 UTC 00:00 秒数）**。
+> - 限流：每 isolate `FEEDBACK_RATE_LIMIT_PER_MIN`（30）；每设备 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（10）；
 >   **缺 `device_id` 不再跳过限流**——按 CF 连接 IP 的内存桶（不落 IP 入库），上限
 >   `FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR`（默认 5）与设备上限取较小值 → **`429` `scope:"no-device"`**。
 > - `/healthz`：`store_mb` 估算纳入 `feedbacks` / `feedback_screenshots`；新增 `feedback_open`、

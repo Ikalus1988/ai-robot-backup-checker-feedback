@@ -65,11 +65,8 @@ URL 里的中文/`&` 也容易被各层网关改写。**下载后你可以随意
 （此前版本内嵌过一枚 GitLab PAT —— 拆两半只是混淆，`strings` 仍可抽出。
 公开分发的二进制里只要留着活凭据就等于泄露，故已清空。）
 
-要用「我要反馈」通道，请自行提供 token（不必重编）：
-1. `%APPDATA%/robot-backup-checker/gitlab_token.txt`
-2. 环境变量 `CHECKER_GITLAB_TOKEN`
-
-两者皆无时，提交会**明报 `auth` 错**，不静默降级。
+自 **v6.37.0** 起，应用内「我要反馈」为**免凭据**通道（直连遥测接收端 `/api/feedback`，无需用户自备 token）。
+旧的 token 路径（`%APPDATA%/robot-backup-checker/gitlab_token.txt`、环境变量 `CHECKER_GITLAB_TOKEN`）**仅作旧版本遗留兼容**，新版本不再需要。
 
 ---
 

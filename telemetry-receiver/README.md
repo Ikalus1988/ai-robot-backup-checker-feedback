@@ -240,14 +240,14 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 ### 限流与闸门
 
 - 每 isolate 每分钟 `FEEDBACK_RATE_LIMIT_PER_MIN`（当前 30），超了 **429 + `retry_after`**（`scope:"per-isolate"`）。
-- 每设备每小时 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（当前 20），超了 **429**（`scope:"per-device"`）。
+- 每设备每小时 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（当前 10），超了 **429**（`scope:"per-device"`）。
 - **缺 `device_id` 不再跳过限流**：改走更严的来源桶（按 CF `cf-connecting-ip` 的内存计数，
   **不落 IP 入库**），上限 `FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR`（默认 5）与设备上限取较小值；
   超限 **429**（`scope:"no-device"`）。
 - **独立日闸门 + paused 检查**（写库前读 D1）：
   - `gate.paused=1`（遥测存储闸门）→ **503 `gate_paused`**；
   - 反馈独立计数复用 `gate` 表的独立行 `day = "feedback:YYYY-MM-DD"`（与 `/api/send` 的日闸门互不挤占），
-    每日上限 `FEEDBACK_GATE_PER_DAY`（默认 500）→ 超出 **429 `scope:"daily-gate"` + `Retry-After`（到次日 UTC 00:00 的秒数）**；
+    每日上限 `FEEDBACK_GATE_PER_DAY`（默认 100）→ 超出 **429 `scope:"daily-gate"` + `Retry-After`（到次日 UTC 00:00 的秒数）**；
   - 无需新表/新迁移（复用现有 `gate` 表）。
 - 通道总开关 `FEEDBACK_ENABLED`（默认开；`0`/`false`/`off` 关闭 → 503 `feedback_disabled`）。
 
