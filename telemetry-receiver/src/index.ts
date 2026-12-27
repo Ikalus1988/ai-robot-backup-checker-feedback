@@ -32,6 +32,12 @@ import {
   handleFeedbackExport,
   feedbackCountsByEmail,
   feedbackCountsByName,
+  cleanupFeedback,
+  feedbackGateDayKey,
+  resolveFeedbackEnabled,
+  resolveFeedbackGateLimit,
+  resolveFeedbackRetentionDays,
+  resolveFeedbackRetentionDelete,
 } from "./feedback.ts";
 import { loadIdentity, renderIdentityHtml, renderDashboardHtml } from "./dashboard.ts";
 import {
@@ -72,6 +78,16 @@ export interface Env {
   FEEDBACK_RATE_LIMIT_PER_MIN?: string;
   /** 每台设备每小时允许的反馈请求数 */
   FEEDBACK_DEVICE_LIMIT_PER_HOUR?: string;
+  /** 缺少 device_id 时的更严桶：每来源 IP 每小时允许的反馈请求数（内存计数，不落 IP） */
+  FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR?: string;
+  /** 反馈通道独立日闸门：每天最多受理多少条反馈请求（gate 表 `feedback:<day>` 行） */
+  FEEDBACK_GATE_PER_DAY?: string;
+  /** 反馈通道总开关（默认开启；"0"/"false"/"off" 关闭） */
+  FEEDBACK_ENABLED?: string;
+  /** 反馈保留天数（默认 90，与隐私承诺一致） */
+  FEEDBACK_RETENTION_DAYS?: string;
+  /** 是否真正执行反馈保留期删除（默认关闭 = dry-run；owner 确认后再置 "1"） */
+  FEEDBACK_RETENTION_DELETE?: string;
   /** 可选：R2 bucket（存反馈截图）。绑了就优先用它，否则落 D1。 */
   FEEDBACK_BUCKET?: R2Bucket;
   /** v6.37.0 账号认证与离线许可（全部走 wrangler secret put，不入仓） */
@@ -1010,7 +1026,8 @@ async function handleDashboard(req: Request, url: URL, env: Env) {
   // 3) 闸门用量：走实时表（gate），不依赖 cron
   const live = await env.DB.prepare(
     `SELECT day, req_count, evt_count, dropped, paused FROM gate
-      WHERE day >= date('now','-1 days') ORDER BY day DESC`,
+      WHERE day >= date('now','-1 days') AND day NOT LIKE 'feedback:%'
+      ORDER BY day DESC`,
   ).all<{ day: string; req_count: number; evt_count: number; dropped: number; paused: number }>();
 
   const gateRows: Array<{ day: string; metric: string; dim: string; value: number }> = [];
@@ -1069,7 +1086,19 @@ async function readStoreSize(env: Env): Promise<{ mb: number | null; source: str
             + (SELECT COALESCE(SUM(LENGTH(device_id)),0) FROM first_seen)
             + (SELECT COALESCE(SUM(LENGTH(day)+LENGTH(metric)+LENGTH(dim)),0) FROM daily_rollup) AS bytes`,
     ).first<{ bytes: number }>();
-    const bytes = Number(r?.bytes);
+    let bytes = Number(r?.bytes);
+    if (!Number.isFinite(bytes)) bytes = 0;
+    // 反馈正文与截图（含 base64）同样占 D1 空间，必须纳入 store_mb 估算；
+    // 表尚未迁移时单独兜底，不让整个估计算法失效。
+    try {
+      const fb = await env.DB.prepare(
+        `SELECT (SELECT COALESCE(SUM(LENGTH(feedback_id)+LENGTH(device_id)+LENGTH(kind)+LENGTH(title)+LENGTH(description)+LENGTH(contact)+LENGTH(reporter)+LENGTH(user_name)+LENGTH(user_email)+LENGTH(user_id)+LENGTH(app_version)+LENGTH(os_info)+LENGTH(page)+LENGTH(last_error)+LENGTH(screenshot_note)+LENGTH(status)+LENGTH(admin_note)),0) FROM feedbacks)
+              + (SELECT COALESCE(SUM(LENGTH(feedback_id)+LENGTH(name)+LENGTH(content_type)+LENGTH(data_base64)+LENGTH(storage)+LENGTH(object_key)),0) FROM feedback_screenshots) AS bytes`,
+      ).first<{ bytes: number }>();
+      bytes += Number(fb?.bytes ?? 0);
+    } catch (err) {
+      console.warn("[store] 反馈表体积估算不可用（表可能尚未创建）：", err instanceof Error ? err.message : err);
+    }
     if (Number.isFinite(bytes)) {
       return { mb: Math.round((bytes / 1048576) * 100) / 100, source: "estimated" };
     }
@@ -1099,16 +1128,34 @@ async function handleHealth(env: Env) {
   //    查不到就报 0，绝不让 healthz 挂掉 —— 监控最怕的就是健康检查本身失败。
   let feedbackToday = 0;
   let feedbackTotal = 0;
+  let feedbackOpen = 0;
   try {
     const r = await env.DB.prepare(
-      `SELECT COUNT(*) AS c, SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END) AS today
+      `SELECT COUNT(*) AS c,
+              SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END) AS today,
+              SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open
          FROM feedbacks`,
-    ).bind(dayStart).first<{ c: number; today: number | null }>();
+    ).bind(dayStart).first<{ c: number; today: number | null; open: number | null }>();
     feedbackTotal = Number(r?.c ?? 0);
     feedbackToday = Number(r?.today ?? 0);
+    feedbackOpen = Number(r?.open ?? 0);
   } catch (err) {
     console.warn("[health] 反馈计数不可用（表可能尚未创建）：", err instanceof Error ? err.message : err);
   }
+  // 反馈通道独立日闸门用量（gate 表的 feedback:<day> 行）
+  let feedbackGateCount = 0;
+  try {
+    const fg = await env.DB.prepare(
+      `SELECT req_count FROM gate WHERE day = ?1`,
+    ).bind(feedbackGateDayKey(day)).first<{ req_count: number }>();
+    feedbackGateCount = Number(fg?.req_count ?? 0);
+  } catch (err) {
+    console.warn("[health] 反馈闸门计数不可用：", err instanceof Error ? err.message : err);
+  }
+  const feedbackEnabled = resolveFeedbackEnabled(env);
+  const feedbackGateLimit = resolveFeedbackGateLimit(env);
+  const feedbackRetentionDays = resolveFeedbackRetentionDays(env);
+  const feedbackCleanupDelete = resolveFeedbackRetentionDelete(env);
   // D1 里的计数是全局精确的（受理路径每请求都写）。
   // pending_dropped 是本 isolate 尚未落库的丢弃数（节流窗口内），仅供参考。
   return json(200, {
@@ -1126,10 +1173,16 @@ async function handleHealth(env: Env) {
     identity_fields: ["user_name", "user_email"],
     // 账号认证与离线许可验签公钥（不含私钥）
     ...getAuthHealthInfo(env),
-    // 应用内反馈通道（免用户 API Key）：开关 + 今日/累计条数（只读观测）
-    feedback_enabled: true,
+    // 应用内反馈通道（免用户 API Key）：开关 + 今日/累计/待处理条数 + 独立日闸门（只读观测）
+    feedback_enabled: feedbackEnabled,
     feedback_today: feedbackToday,
     feedback_total: feedbackTotal,
+    feedback_open: feedbackOpen,
+    feedback_gate_count: feedbackGateCount,
+    feedback_gate_limit: feedbackGateLimit,
+    feedback_gate_paused: g.paused === 1,
+    feedback_retention_days: feedbackRetentionDays,
+    feedback_cleanup_delete_enabled: feedbackCleanupDelete,
     // 限流配置（注意是 per-isolate，不是全局精确）
     rate_limit_per_min: resolveRateLimit(env),
     rate_limit_scope: "per-isolate",
@@ -1354,6 +1407,21 @@ async function rollupAndCleanup(env: Env) {
     `DELETE FROM daily_rollup
       WHERE metric IN ('user_name', 'user_email') AND day < date('now', ?1)`,
   ).bind(`-${retention} days`).run();
+
+  // 2.5) 反馈保留期清理：默认 dry-run 只计数；owner 置 FEEDBACK_RETENTION_DELETE=1 才真删。
+  //      表尚未迁移时不让它影响 events 聚合与存储闸门。
+  try {
+    const fbRetentionDays = resolveFeedbackRetentionDays(env);
+    const fbDelete = resolveFeedbackRetentionDelete(env);
+    const fbClean = await cleanupFeedback(env, { retentionDays: fbRetentionDays, dryRun: !fbDelete });
+    console.log(
+      `[feedback-cleanup] ${fbClean.dry_run ? "dry-run（未删除）" : "已删除"}：` +
+        `feedbacks=${fbClean.feedbacks} screenshots=${fbClean.screenshots} r2=${fbClean.r2_objects}` +
+        `（保留 ${fbClean.retention_days} 天）`,
+    );
+  } catch (err) {
+    console.error("[feedback-cleanup] 反馈保留期清理失败（不影响 events 聚合/闸门）：", err);
+  }
 
   // 3) 存储闸门：清理后仍有超期未删的行 → 超过阈值 → 暂停上报（返 204）
   //    阈值来自 GATE_RETENTION_BACKLOG_ROWS（单位：行）——

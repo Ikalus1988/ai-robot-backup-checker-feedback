@@ -39,6 +39,16 @@ export interface FeedbackEnv {
   FEEDBACK_RATE_LIMIT_PER_MIN?: string;
   /** 每台设备每小时允许的反馈请求数。 */
   FEEDBACK_DEVICE_LIMIT_PER_HOUR?: string;
+  /** 缺少 device_id 时的更严桶：每来源 IP 每小时允许的反馈请求数（内存计数，不落 IP） */
+  FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR?: string;
+  /** 反馈通道独立日闸门：每天最多受理多少条反馈请求（写入 gate 表 `feedback:<day>` 行） */
+  FEEDBACK_GATE_PER_DAY?: string;
+  /** 反馈通道总开关（默认开启；"0"/"false"/"off" 关闭 → 503 feedback_disabled） */
+  FEEDBACK_ENABLED?: string;
+  /** 反馈隐私保留天数（默认 90，与隐私承诺一致） */
+  FEEDBACK_RETENTION_DAYS?: string;
+  /** 是否真的执行反馈保留期删除（默认关闭 = 仅 dry-run 计数，owner 确认后再置 "1" 启用） */
+  FEEDBACK_RETENTION_DELETE?: string;
   /** 可选：R2 bucket（存截图）。绑了就优先用它，否则落 D1。 */
   FEEDBACK_BUCKET?: R2Bucket;
 }
@@ -69,6 +79,54 @@ const FIELD_LIMIT = {
 
 const DEFAULT_FEEDBACK_RATE_PER_MIN = 30;
 const DEFAULT_FEEDBACK_DEVICE_PER_HOUR = 20;
+const DEFAULT_NO_DEVICE_LIMIT_PER_HOUR = 5;
+const DEFAULT_FEEDBACK_GATE_PER_DAY = 500;
+const DEFAULT_FEEDBACK_RETENTION_DAYS = 90;
+
+/** 反馈日闸门复用现有 gate 表，用 `feedback:<UTC day>` 作为独立行键（无需新表/迁移）。 */
+export const FEEDBACK_GATE_DAY_PREFIX = "feedback:";
+export function feedbackGateDayKey(day: string): string {
+  return `${FEEDBACK_GATE_DAY_PREFIX}${day}`;
+}
+
+export function resolveFeedbackEnabled(env: FeedbackEnv): boolean {
+  const raw = env.FEEDBACK_ENABLED;
+  if (raw === undefined || raw === null || raw.trim() === "") return true;
+  const v = raw.trim().toLowerCase();
+  return !(v === "0" || v === "false" || v === "off" || v === "no");
+}
+
+export function resolveFeedbackGateLimit(env: FeedbackEnv): number {
+  return resolveLimit(env.FEEDBACK_GATE_PER_DAY, "FEEDBACK_GATE_PER_DAY", DEFAULT_FEEDBACK_GATE_PER_DAY);
+}
+
+export function resolveFeedbackRetentionDays(env: FeedbackEnv): number {
+  const raw = env.FEEDBACK_RETENTION_DAYS;
+  if (raw === undefined || raw === null || raw.trim() === "") {
+    console.warn(`[feedback] FEEDBACK_RETENTION_DAYS 未配置 → 使用默认 ${DEFAULT_FEEDBACK_RETENTION_DAYS} 天`);
+    return DEFAULT_FEEDBACK_RETENTION_DAYS;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    console.warn(`[feedback] FEEDBACK_RETENTION_DAYS 非法 → 使用默认 ${DEFAULT_FEEDBACK_RETENTION_DAYS} 天`);
+    return DEFAULT_FEEDBACK_RETENTION_DAYS;
+  }
+  return n;
+}
+
+/** 默认 false（dry-run）：真正删除反馈里的 PII 需要 owner 显式确认并置 "1"。 */
+export function resolveFeedbackRetentionDelete(env: FeedbackEnv): boolean {
+  const raw = env.FEEDBACK_RETENTION_DELETE;
+  if (raw === undefined || raw === null || raw.trim() === "") return false;
+  const v = raw.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes" || v === "on";
+}
+
+function retryAfterUntilNextUtcDay(nowMs = Date.now()): number {
+  const d = new Date(nowMs);
+  const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+  return Math.max(1, Math.ceil((next - nowMs) / 1000));
+}
 
 // ── 限流（与遥测上报各自的桶，互不影响）────────────────────────
 interface TokenBucket { tokens: number; last: number }
@@ -390,6 +448,36 @@ async function storeScreenshots(env: FeedbackEnv, input: FeedbackInput, createdA
   return stored;
 }
 
+// ── 反馈通道闸门（独立日闸门 + 全局 paused 检查）────────────────
+interface FeedbackGateState {
+  paused: number;
+  reqCount: number;
+  dropped: number;
+}
+
+async function readFeedbackGateState(env: FeedbackEnv, day: string): Promise<FeedbackGateState> {
+  // paused 来自遥测的全局存储闸门（gate <day> 行）：清理跟不上写入时，反馈也不能继续写库。
+  const main = await env.DB.prepare(
+    `SELECT paused FROM gate WHERE day = ?1`,
+  ).bind(day).first<{ paused: number }>();
+  // 独立日闸门：gate 表里的 `feedback:<day>` 行（req_count = 已受理反馈请求数）。
+  const fb = await env.DB.prepare(
+    `SELECT req_count, dropped FROM gate WHERE day = ?1`,
+  ).bind(feedbackGateDayKey(day)).first<{ req_count: number; dropped: number }>();
+  return {
+    paused: Number(main?.paused ?? 0),
+    reqCount: Number(fb?.req_count ?? 0),
+    dropped: Number(fb?.dropped ?? 0),
+  };
+}
+
+async function bumpFeedbackGate(env: FeedbackEnv, day: string): Promise<void> {
+  await env.DB.prepare(
+    `INSERT INTO gate (day, req_count, evt_count, dropped, paused) VALUES (?1,1,0,0,0)
+     ON CONFLICT(day) DO UPDATE SET req_count = req_count + 1`,
+  ).bind(feedbackGateDayKey(day)).run();
+}
+
 // ── POST /api/feedback ───────────────────────────────────────
 export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promise<Response> {
   // 1) 鉴权：**只有带了 key 才校验**；没带 key 的普通用户必须能提交。
@@ -413,6 +501,15 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
     }
   }
 
+  // 1.5) 通道总开关（owner 可一键关闭反馈写入口）
+  if (!resolveFeedbackEnabled(env)) {
+    return json(503, {
+      ok: false,
+      error: "feedback_disabled",
+      message: "应用内反馈通道已关闭。",
+    });
+  }
+
   // 2) 限流（先于读体：洪峰期连 body 都不读）
   const perMin = resolveLimit(env.FEEDBACK_RATE_LIMIT_PER_MIN, "FEEDBACK_RATE_LIMIT_PER_MIN", DEFAULT_FEEDBACK_RATE_PER_MIN);
   const token = takeFeedbackToken(perMin);
@@ -422,7 +519,41 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
       error: "rate_limited",
       message: "反馈提交过于频繁，请稍后再试。",
       retry_after: token.retryAfterSec,
+      scope: "per-isolate",
     });
+  }
+
+  // 2.5) 反馈通道闸门：独立日上限 + 全局 paused 检查（放在读体/写库之前）
+  const day = new Date().toISOString().slice(0, 10);
+  const gate = await readFeedbackGateState(env, day);
+  if (gate.paused === 1) {
+    console.warn("[feedback] 存储闸门 paused=1 → 拒收反馈（503）");
+    return json(503, {
+      ok: false,
+      error: "gate_paused",
+      message: "反馈通道暂时停用（存储闸门已暂停），请稍后再试。",
+    });
+  }
+  const gateLimit = resolveFeedbackGateLimit(env);
+  if (gate.reqCount >= gateLimit) {
+    const retryAfter = retryAfterUntilNextUtcDay();
+    console.warn(`[feedback] 日闸门触顶（${gate.reqCount}/${gateLimit}）→ 429，Retry-After=${retryAfter}s`);
+    return new Response(
+      JSON.stringify({
+        ok: false,
+        error: "rate_limited",
+        message: `今日反馈受理已达上限（${gateLimit} 条/天），请稍后再试。`,
+        retry_after: retryAfter,
+        scope: "daily-gate",
+      }),
+      {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          "retry-after": String(retryAfter),
+        },
+      },
+    );
   }
 
   // 3) 请求体上限（契约 4MB）
@@ -450,13 +581,16 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   }
   const input = checked.value;
 
-  // 5) 单设备限流（有 device_id 才算；没带就只受上面那个每分钟桶约束）
+  // 5) 单设备 / 无设备限流
+  //    ⚠️ 缺 device_id 绝不能整段跳过限流：改走更严的来源桶（按 CF 连接 IP，
+  //    仅 isolate 内存计数、不落库，遵守「不落 IP 入库」红线），且上限取
+  //    FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR 与设备上限的较小值。
+  const perHour = resolveLimit(
+    env.FEEDBACK_DEVICE_LIMIT_PER_HOUR,
+    "FEEDBACK_DEVICE_LIMIT_PER_HOUR",
+    DEFAULT_FEEDBACK_DEVICE_PER_HOUR,
+  );
   if (input.device_id) {
-    const perHour = resolveLimit(
-      env.FEEDBACK_DEVICE_LIMIT_PER_HOUR,
-      "FEEDBACK_DEVICE_LIMIT_PER_HOUR",
-      DEFAULT_FEEDBACK_DEVICE_PER_HOUR,
-    );
     const dev = takeDeviceToken(input.device_id, perHour);
     if (!dev.ok) {
       return json(429, {
@@ -464,6 +598,24 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
         error: "rate_limited",
         message: "该设备提交反馈过于频繁，请稍后再试。",
         retry_after: dev.retryAfterSec,
+      });
+    }
+  } else {
+    const noDeviceLimit = resolveLimit(
+      env.FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR,
+      "FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR",
+      DEFAULT_NO_DEVICE_LIMIT_PER_HOUR,
+    );
+    const effectiveLimit = Math.min(noDeviceLimit, perHour);
+    const ip = (req.headers.get("cf-connecting-ip") ?? "").trim() || "unknown";
+    const dev = takeDeviceToken(`nodevice:${ip}`, effectiveLimit);
+    if (!dev.ok) {
+      return json(429, {
+        ok: false,
+        error: "rate_limited",
+        message: "提交反馈过于频繁（未携带设备标识的来源桶），请稍后再试。",
+        retry_after: dev.retryAfterSec,
+        scope: "no-device",
       });
     }
   }
@@ -532,6 +684,9 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
         (await env.DB.prepare(`SELECT created_at FROM feedbacks WHERE feedback_id=?1`)
           .bind(input.feedback_id).first<{ created_at: number }>())?.created_at ?? now,
       );
+
+  // 7) 独立日闸门计数（受理的反馈请求数；放在写入之后，失败不掩盖已入库结果）
+  await bumpFeedbackGate(env, day);
 
   return json(created ? 201 : 200, {
     ok: true,
@@ -748,4 +903,114 @@ export async function feedbackCountsByName(env: FeedbackEnv): Promise<Map<string
     console.error("[feedback] 反馈数统计失败（表可能尚未创建）：", err instanceof Error ? err.message : err);
   }
   return map;
+}
+
+
+// ── 反馈保留期清理（cron 调用；默认 dry-run，owner 确认后再启用真删）────
+export interface FeedbackCleanupOptions {
+  retentionDays?: number;
+  dryRun?: boolean;
+  now?: number;
+}
+
+export interface FeedbackCleanupResult {
+  retention_days: number;
+  dry_run: boolean;
+  cutoff: number;
+  feedbacks: number;
+  screenshots: number;
+  r2_objects: number;
+}
+
+/**
+ * 清理超期的反馈及其截图（反馈正文含姓名/邮箱/联系方式，截图含用户界面，
+ * 均按与隐私承诺一致的保留期处理；默认 90 天）。
+ *
+ * ⚠️ dryRun 默认 true：只统计「将删除」的行数、不真正删除。
+ *    真正删除生产数据属 owner 决定（`FEEDBACK_RETENTION_DELETE=1` 才启用）。
+ */
+export async function cleanupFeedback(
+  env: FeedbackEnv,
+  opts: FeedbackCleanupOptions = {},
+): Promise<FeedbackCleanupResult> {
+  const retentionDays = opts.retentionDays ?? resolveFeedbackRetentionDays(env);
+  const dryRun = opts.dryRun ?? !resolveFeedbackRetentionDelete(env);
+  const now = opts.now ?? Math.floor(Date.now() / 1000);
+  const cutoff = now - retentionDays * 86400;
+
+  const oldFeedbacksWhere = `created_at < ?1`;
+  const oldScreenshotsWhere =
+    `created_at < ?1 OR feedback_id IN (SELECT feedback_id FROM feedbacks WHERE created_at < ?2)`;
+
+  if (dryRun) {
+    const fb = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM feedbacks WHERE ${oldFeedbacksWhere}`,
+    ).bind(cutoff).first<{ c: number }>();
+    const shots = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM feedback_screenshots WHERE ${oldScreenshotsWhere}`,
+    ).bind(cutoff, cutoff).first<{ c: number }>();
+    return {
+      retention_days: retentionDays,
+      dry_run: true,
+      cutoff,
+      feedbacks: Number(fb?.c ?? 0),
+      screenshots: Number(shots?.c ?? 0),
+      r2_objects: 0,
+    };
+  }
+
+  // R2 里的截图对象：先尽力删除，避免只删 D1 元数据留下孤儿对象。
+  let r2Objects = 0;
+  if (env.FEEDBACK_BUCKET) {
+    try {
+      const r = await env.DB.prepare(
+        `SELECT id, object_key FROM feedback_screenshots
+          WHERE storage = 'r2' AND object_key <> '' AND (${oldScreenshotsWhere})`,
+      ).bind(cutoff, cutoff).all<{ id: number; object_key: string }>();
+      for (const row of r.results ?? []) {
+        try {
+          await env.FEEDBACK_BUCKET.delete(row.object_key);
+          r2Objects++;
+        } catch (err) {
+          console.error("[feedback-cleanup] R2 删除失败（继续删 D1 行）：", err instanceof Error ? err.message : err);
+        }
+      }
+    } catch (err) {
+      console.error("[feedback-cleanup] R2 对象列表查询失败（继续删 D1 行）：", err instanceof Error ? err.message : err);
+    }
+  }
+
+  // 分批删（与 events 清理同口径：一次删太多会撞执行时限/写额度）
+  let screenshots = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = await env.DB.prepare(
+      `DELETE FROM feedback_screenshots WHERE id IN (
+         SELECT id FROM feedback_screenshots WHERE ${oldScreenshotsWhere} LIMIT 500
+       )`,
+    ).bind(cutoff, cutoff).run();
+    const changes = Number(r.meta?.changes ?? 0);
+    screenshots += changes;
+    if (changes < 500) break;
+  }
+
+  let feedbacks = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = await env.DB.prepare(
+      `DELETE FROM feedbacks WHERE feedback_id IN (
+         SELECT feedback_id FROM feedbacks WHERE ${oldFeedbacksWhere} LIMIT 500
+       )`,
+    ).bind(cutoff).run();
+    const changes = Number(r.meta?.changes ?? 0);
+    feedbacks += changes;
+    if (changes < 500) break;
+  }
+
+  return {
+    retention_days: retentionDays,
+    dry_run: false,
+    cutoff,
+    feedbacks,
+    screenshots,
+    r2_objects: r2Objects,
+  };
 }
