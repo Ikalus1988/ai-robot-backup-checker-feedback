@@ -398,9 +398,59 @@ async function withScreenshots(env: FeedbackEnv, rows: FeedbackRow[]): Promise<F
   return rows.map((r) => ({ ...r, screenshots: meta.get(r.feedback_id) ?? [] }));
 }
 
+function decodeBase64ToBytes(dataBase64: string): Uint8Array {
+  const bin = atob(dataBase64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+// 已允许的截图类型（png/jpeg/webp）的魔数：用于区分「R2 里已是原始字节」与
+// 历史版本误写入的 base64 ASCII 文本。
+function hasImageMagic(bytes: Uint8Array): boolean {
+  if (bytes.length >= 8 &&
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return true; // PNG
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return true; // JPEG
+  if (bytes.length >= 12) { // WebP: RIFF....WEBP
+    const ascii = (start: number) =>
+      String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]);
+    if (ascii(0) === "RIFF" && ascii(8) === "WEBP") return true;
+  }
+  return false;
+}
+
+/**
+ * 读取 R2 对象字节。
+ * 现行写入一律是原始二进制字节，直接返回；仅为兼容 v1.20 之前误存成 base64 ASCII
+ * 文本的历史对象做可判别回退：仅当字节不是任何允许图片的魔数、整段是合法 base64 文本、
+ * 且解码结果带允许图片魔数时才解码。其余无法判别的历史坏对象原样返回。
+ */
+function decodeStoredR2Bytes(bytes: Uint8Array): Uint8Array {
+  if (hasImageMagic(bytes)) return bytes;
+  if (bytes.length === 0 || bytes.length % 4 !== 0) return bytes;
+  // 先确认全为 ASCII base64 字符，避免把任意二进制当文本解码
+  let ascii = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    const ok =
+      (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) ||
+      (b >= 0x30 && b <= 0x39) || b === 0x2b || b === 0x2f || b === 0x3d;
+    if (!ok) return bytes;
+    ascii += String.fromCharCode(b);
+  }
+  if (!B64_RE.test(ascii)) return bytes;
+  try {
+    const decoded = decodeBase64ToBytes(ascii);
+    return hasImageMagic(decoded) ? decoded : bytes;
+  } catch {
+    return bytes;
+  }
+}
+
 /**
  * 写截图。**元数据永远落 D1**（看板要靠它列截图、给 sid），二进制按 storage 列决定在哪：
- *   storage='r2' → 对象在 R2（object_key 指向），D1 只留元数据
+ *   storage='r2' → 原始二进制字节存 R2（object_key 指向），D1 只留元数据（data_base64=''）
  *   storage='d1' → base64 直接存在 D1 的 data_base64 里（无 R2 绑定时的默认路径）
  *
  * ⚠️ R2 写失败**不能**让整条反馈失败：那张图跳过，其余照存，失败原因记进备注。
@@ -419,7 +469,10 @@ async function storeScreenshots(env: FeedbackEnv, input: FeedbackInput, createdA
     if (env.FEEDBACK_BUCKET) {
       objectKey = `feedback/${input.feedback_id}/${i + 1}-${shot.name || "shot.png"}`;
       try {
-        await env.FEEDBACK_BUCKET.put(objectKey, shot.data_base64, {
+        // ⚠️ 必须解码为原始字节写入：直接 put(base64 字符串) 会把 ASCII 文本当图片存，
+        //    读取端拿到的就不是图片二进制。
+        const rawBytes = decodeBase64ToBytes(shot.data_base64);
+        await env.FEEDBACK_BUCKET.put(objectKey, rawBytes, {
           httpMetadata: { contentType: shot.content_type },
         });
         storage = "r2";
@@ -626,8 +679,10 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   const note = input.screenshot_notes.join("；");
   // 先按「计划入库的截图张数」写主表（校验后已知的张数），
   // 真正写完截图后若与实际不符再回填 —— 正常路径一次写入都不用多写。
-  // 可选关联登录态 user_id（Bearer 有效则自动补齐；未登录或无效 token 绝不阻断反馈提交）
-  const resolvedUserId = input.user_id || await resolveOptionalBearerUserId(req, env.DB);
+  // 可选关联登录态 user_id：**只信任有效 Bearer 解析出的 verified user_id**。
+  // 请求体里的 user_id 是客户端自报，不可信：匿名/无效/吊销 token 时一律忽略（存空串），
+  // 有效 Bearer 时也以 token 用户为准（body 里填了别的 user_id 也不采纳）；未登录绝不阻断反馈提交。
+  const resolvedUserId = await resolveOptionalBearerUserId(req, env.DB);
   const plannedShots = input.screenshots.length;
   const inserted = await env.DB.prepare(
     `INSERT INTO feedbacks
@@ -815,12 +870,11 @@ export async function handleFeedbackScreenshot(
   if (row.storage === "r2" && env.FEEDBACK_BUCKET) {
     const obj = await env.FEEDBACK_BUCKET.get(row.object_key);
     if (!obj) return json(404, { ok: false, error: "not_found", message: "找不到这张截图。" });
-    bytes = new Uint8Array(await obj.arrayBuffer());
+    // R2 存的是原始字节，直接返回（历史 base64 文本对象见 decodeStoredR2Bytes 的可判别兼容）
+    bytes = decodeStoredR2Bytes(new Uint8Array(await obj.arrayBuffer()));
   } else {
     try {
-      const bin = atob(row.data_base64);
-      bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      bytes = decodeBase64ToBytes(row.data_base64);
     } catch {
       return json(500, { ok: false, error: "decode_failed", message: "截图内容解码失败。" });
     }
@@ -911,7 +965,12 @@ export interface FeedbackCleanupResult {
   cutoff: number;
   feedbacks: number;
   screenshots: number;
+  /** dry-run = 待删 R2 对象数；真删 = 实际删除成功的 R2 对象数 */
   r2_objects: number;
+  /** R2 删除失败数（或列表查询/绑定缺失时的失败计数）；>0 时跳过本次 D1 删除以保留元数据待重试 */
+  r2_failed: number;
+  /** 因 R2 清理失败而未执行 D1 删除（元数据保留待下次重试） */
+  d1_cleanup_skipped: boolean;
 }
 
 /**
@@ -941,60 +1000,97 @@ export async function cleanupFeedback(
     const shots = await env.DB.prepare(
       `SELECT COUNT(*) AS c FROM feedback_screenshots WHERE ${oldScreenshotsWhere}`,
     ).bind(cutoff, cutoff).first<{ c: number }>();
+    // 真实统计待删 R2 对象数（不能恒报 0）
+    const r2 = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM feedback_screenshots
+        WHERE storage = 'r2' AND object_key <> '' AND (${oldScreenshotsWhere})`,
+    ).bind(cutoff, cutoff).first<{ c: number }>();
     return {
       retention_days: retentionDays,
       dry_run: true,
       cutoff,
       feedbacks: Number(fb?.c ?? 0),
       screenshots: Number(shots?.c ?? 0),
-      r2_objects: 0,
+      r2_objects: Number(r2?.c ?? 0),
+      r2_failed: 0,
+      d1_cleanup_skipped: false,
     };
   }
 
-  // R2 里的截图对象：先尽力删除，避免只删 D1 元数据留下孤儿对象。
+  // R2 里的截图对象：先删对象。**任一删除失败（或无法确认对象清单）时不得继续删 D1 元数据**，
+  // 否则留下的 R2 对象会变成无元数据可追踪的孤儿（含用户界面 PII）。安全做法：
+  // 本次整体跳过 D1 删除，保留元数据待下次 cron 重试；R2 delete 对已删对象幂等。
   let r2Objects = 0;
-  if (env.FEEDBACK_BUCKET) {
-    try {
-      const r = await env.DB.prepare(
-        `SELECT id, object_key FROM feedback_screenshots
-          WHERE storage = 'r2' AND object_key <> '' AND (${oldScreenshotsWhere})`,
-      ).bind(cutoff, cutoff).all<{ id: number; object_key: string }>();
-      for (const row of r.results ?? []) {
+  let r2Failed = 0;
+  let d1CleanupSkipped = false;
+  let r2Rows: Array<{ id: number; object_key: string }> = [];
+  try {
+    const r = await env.DB.prepare(
+      `SELECT id, object_key FROM feedback_screenshots
+        WHERE storage = 'r2' AND object_key <> '' AND (${oldScreenshotsWhere})`,
+    ).bind(cutoff, cutoff).all<{ id: number; object_key: string }>();
+    r2Rows = r.results ?? [];
+  } catch (err) {
+    console.error(
+      "[feedback-cleanup] R2 对象列表查询失败（本次跳过 D1 删除，避免留下孤儿对象）：",
+      err instanceof Error ? err.message : err,
+    );
+    r2Failed++;
+    d1CleanupSkipped = true;
+  }
+
+  if (!d1CleanupSkipped && r2Rows.length > 0) {
+    if (!env.FEEDBACK_BUCKET) {
+      // 有 R2 元数据却没绑定 bucket：不能删元数据（对象无法删除也没法确认），保留待重试
+      console.error(
+        `[feedback-cleanup] 存在 ${r2Rows.length} 个待删 R2 截图元数据但未绑定 FEEDBACK_BUCKET（保留 D1 元数据待重试）`,
+      );
+      r2Failed += r2Rows.length;
+      d1CleanupSkipped = true;
+    } else {
+      for (const row of r2Rows) {
         try {
           await env.FEEDBACK_BUCKET.delete(row.object_key);
           r2Objects++;
         } catch (err) {
-          console.error("[feedback-cleanup] R2 删除失败（继续删 D1 行）：", err instanceof Error ? err.message : err);
+          r2Failed++;
+          console.error(
+            `[feedback-cleanup] R2 删除失败 object_key=${row.object_key}（保留 D1 元数据待下次重试）：`,
+            err instanceof Error ? err.message : err,
+          );
         }
       }
-    } catch (err) {
-      console.error("[feedback-cleanup] R2 对象列表查询失败（继续删 D1 行）：", err instanceof Error ? err.message : err);
+      if (r2Failed > 0) d1CleanupSkipped = true;
     }
   }
 
   // 分批删（与 events 清理同口径：一次删太多会撞执行时限/写额度）
   let screenshots = 0;
-  for (let i = 0; i < 40; i++) {
-    const r = await env.DB.prepare(
-      `DELETE FROM feedback_screenshots WHERE id IN (
-         SELECT id FROM feedback_screenshots WHERE ${oldScreenshotsWhere} LIMIT 500
-       )`,
-    ).bind(cutoff, cutoff).run();
-    const changes = Number(r.meta?.changes ?? 0);
-    screenshots += changes;
-    if (changes < 500) break;
+  if (!d1CleanupSkipped) {
+    for (let i = 0; i < 40; i++) {
+      const r = await env.DB.prepare(
+        `DELETE FROM feedback_screenshots WHERE id IN (
+           SELECT id FROM feedback_screenshots WHERE ${oldScreenshotsWhere} LIMIT 500
+         )`,
+      ).bind(cutoff, cutoff).run();
+      const changes = Number(r.meta?.changes ?? 0);
+      screenshots += changes;
+      if (changes < 500) break;
+    }
   }
 
   let feedbacks = 0;
-  for (let i = 0; i < 40; i++) {
-    const r = await env.DB.prepare(
-      `DELETE FROM feedbacks WHERE feedback_id IN (
-         SELECT feedback_id FROM feedbacks WHERE ${oldFeedbacksWhere} LIMIT 500
-       )`,
-    ).bind(cutoff).run();
-    const changes = Number(r.meta?.changes ?? 0);
-    feedbacks += changes;
-    if (changes < 500) break;
+  if (!d1CleanupSkipped) {
+    for (let i = 0; i < 40; i++) {
+      const r = await env.DB.prepare(
+        `DELETE FROM feedbacks WHERE feedback_id IN (
+           SELECT feedback_id FROM feedbacks WHERE ${oldFeedbacksWhere} LIMIT 500
+         )`,
+      ).bind(cutoff).run();
+      const changes = Number(r.meta?.changes ?? 0);
+      feedbacks += changes;
+      if (changes < 500) break;
+    }
   }
 
   return {
@@ -1004,5 +1100,7 @@ export async function cleanupFeedback(
     feedbacks,
     screenshots,
     r2_objects: r2Objects,
+    r2_failed: r2Failed,
+    d1_cleanup_skipped: d1CleanupSkipped,
   };
 }

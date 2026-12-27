@@ -1,5 +1,30 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.20 变更（2026-12-27，反馈 user_id 只认 Bearer + R2 截图原始字节/安全清理）**：
+> - **C3 反馈归属**：`POST /api/feedback` 的 `user_id` **只取有效 Bearer 解析出的 verified user_id**；
+>   请求体里的 `user_id` 属客户端自报，一律不再信任。匿名/无效/吊销/过期/封禁 token 时忽略 body `user_id`
+>   （入库为空串 `''`）；有效 Bearer 且 body 带不同 `user_id` 时以 token 用户为准（不报 400）。
+>   匿名反馈免 key 主流程与正文 100% 保留不变（仍 201）。
+> - **C4 R2 截图写入/读取**：绑定 `FEEDBACK_BUCKET` 时，写入前先把 base64 解码为**原始二进制字节**
+>   （`Uint8Array`）再 `put`，保留 `httpMetadata.contentType`；D1 元数据 `data_base64` 为空串。
+>   读取 `R2 get` 直接返回原始字节（不再把 base64 文本当图片返回）。
+>   对 v1.20 前误存成 base64 ASCII 的历史对象提供**可判别兼容**：仅当对象字节不符合任何允许图片
+>   （png/jpeg/webp）魔数、整段为合法 base64 文本、且解码结果带允许图片魔数时才解码；
+>   其余无法判别的历史坏对象原样返回（兼容边界，不做生产数据迁移）。
+> - **C4 清理语义**：真删路径先删 R2 对象；**任一 R2 delete 失败（或对象清单查询失败、有 R2 元数据但未绑定 bucket）
+>   时整体跳过本次 D1 删除**，保留 `feedbacks` / `feedback_screenshots` 元数据待下次 cron 重试
+>   （R2 delete 对已删对象幂等），不再静默删 D1 留下孤儿对象。清理结果新增可观测字段
+>   `r2_failed`、`d1_cleanup_skipped`，cron 日志一并打印。
+> - **dry-run 统计**：`r2_objects` 真实统计待删 R2 截图元数据行数（不再恒报 0）。
+>   未绑定 R2 且仅有 D1 截图时行为不变。
+> - **测试（正 + 负，防假绿）**：新增 `test/feedback-user-id.test.ts`（匿名 body 带 user_id 入库为空、
+>   有效 Bearer 自动关联、token 与 body 不同以 token 为准、无效/吊销/过期/封禁 token 不关联且仍 201，
+>   全部断言 DB `user_id`）；新增 `test/feedback-r2.test.ts`（内存 R2 mock 注入 `FEEDBACK_BUCKET`：
+>   1×1 PNG base64 → R2 对象字节等于 `Buffer.from(base64,'base64')` 且非 ASCII、GET 逐字节一致 +
+>   content-type、大图/3 张多图、缺对象 404、历史 base64 兼容边界、dry-run 真实 R2 计数、
+>   R2 delete 抛错保留 D1 元数据并可观测/重试成功、未绑定 R2 走 D1 不变）。均纳入 `npm test`。
+> - 未部署、未做生产数据清理/迁移；不改变反馈免 key 主流程、正文校验与既有测试。
+
 > **v1.19 变更（2026-12-27，OTP 验证码/发码限流并发竞态修复：原子条件写 + 补偿）**：
 > 修复 `telemetry-receiver/src/auth.ts` 中「先读计数/旧 attempts 快照 → 再写」的并发竞态；
 > 旧实现下 8 个并发错码只把 `attempts` 写成 1，5 个并发同邮箱 `otp/send` 全部 200 并发出 5 封邮件。
