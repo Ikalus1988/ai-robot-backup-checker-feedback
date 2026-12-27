@@ -79,6 +79,7 @@ GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置
 - Worker 独立校验：姓名 ≤24 Unicode 字符、邮箱 ≤64 字符，允许中文，拒绝控制字符与非法类型；`user_login` 必须至少带姓名或邮箱。非法身份返回 `400 bad_user_identity`。
 - 身份写入 `events.user_name/user_email`，不经过 ASCII `tag`；看板新增 `user_login`、`user_name`、`user_email` 指标。
 - 明文身份随 `events` 保留 90 天；`daily_rollup` 中的 `user_name/user_email` 聚合行也由 cron 按同周期清理。`user_login` 只是计数，可随普通聚合长期保留。
+- 看板身份聚合键 `UKEY` **优先稳定 `user_id`**（`u:` 前缀），缺失时依次退到小写邮箱（`e:`）/小写姓名（`n:`）；「反馈数」在 `feedbacks` 按同一 `UKEY` 一次 `GROUP BY` 聚合，不再把邮箱与姓名两表相加（同 name+email 只计 1，同名不同邮箱/不同 user_id 不串；无 `user_id` 旧行仍按邮箱/姓名兜底）。
 
 ### 现有 D1 的迁移与上线顺序
 
