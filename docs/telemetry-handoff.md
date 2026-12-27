@@ -1,5 +1,26 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.22 变更（2026-12-27，`/api/send` 副作用顺序修复：非法 tag / 429 / 204 / paused 不再写 `device_version`）**：
+> 旧实现把 `resolveStaleExe`（每次主键点查 `device_version`，首见/升级时 INSERT/UPDATE）放在 tag 校验、
+> 单设备限流、日闸门/`overBudget`/`paused` 判断之前，导致非法 tag 返回 400 或闸门返回 204 时仍写
+> `device_version`（坏报文与超预算流量产生持久化副作用，削弱 204 降级「账单不增长」前提）。
+> - **新顺序（`telemetry-receiver/src/index.ts` `handleSend`）**：
+>   鉴权 → per-isolate 速率 → 读体/解析 → 全部无副作用校验（website/hostname/name/id/身份/`user_id`/
+>   tag 与 tag 枚举/时间戳/幂等键）→ 单设备内存限流 → 读 `gate` 判 `overBudget`/`paused`
+>   → **确认通过闸门后**才执行 `resolveStaleExe` 读写 `device_version` → 与事件/`first_seen`/闸门计数
+>   同一 batch 落库。
+> - **不变量**：非法 tag（`400 bad_tag` / `bad_tag_value`）零 D1 写；单设备限流 `429` 不写 `device_version`
+>   也不更新已有设备 `max_version`；日闸门满/`paused=1` 返回 `204` 不写 `device_version` / `events`
+>   （仅按既有设计节流累加 `gate.dropped`，不改计数口径）；合法事件首见/升级/降级仍正确
+>   INSERT/UPDATE `device_version`，`version_below_max` 语义与事件幂等键、闸门计数口径不变。
+> - **测试（正 + 负，防假绿）**：新增 `test/send-side-effects.test.ts`（`node:sqlite` 真实 D1 断言 DB 状态，
+>   不只断言状态码；旧实现下 9/10 用例红，修复后全绿）：非法 tag/非法枚举 tag 400 后 `device_version`
+>   与 `events` 均 0 行；日闸门满 204、`paused=1` 204 后 0 行且不更新已有 `max_version`；
+>   单设备 429 不更新已有设备 `max_version`、新设备经 204 后再 429 仍 0 行；合法首见/升级/降级
+>   的 `device_version.max_version` 与 `version_below_max` 正确；并发非法 tag/overBudget 风暴各 20 路
+>   全部 400/204 且零 `device_version` 行。已纳入 `npm test`。
+> - 未部署、不改生产数据、不改变事件幂等键/闸门计数口径与其它链路。
+
 > **v1.21 变更（2026-12-27，旧库迁移链修复：`feedbacks.user_id`、幂等补列、文档顺序与集成测试）**：
 > - **旧库固定升级顺序**（README 与本文统一）：
 >   `migrations/2026-12-25-add-auth-tables.sql` → `migrations/2026-12-25-add-user-identity.sql` →

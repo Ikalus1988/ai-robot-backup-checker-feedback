@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.21**，含旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.22**，含 `/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -159,6 +159,11 @@ WAF / Bot 规则拦下（计划书 §5.9）——**不是报文非法**，不得
   （批量功能事件 `feature_batch` / `check_hit` 会成批产生）→ 20 会**误伤正常批量操作**。
   失控客户端（重试风暴）分钟级可达数百次 → 仍被稳稳挡住。
 - 放在**每日闸门之前**：失控设备要在烧 D1 额度之前就被挡住，而不是先花一次 D1 读。
+- **`/api/send` 副作用顺序（v1.22）**：先完成全部无副作用校验（鉴权/报文字段/身份/`user_id`/tag 与枚举/时间戳/幂等键）
+  + 单设备内存限流 + 日闸门/`overBudget`/`paused` 判断；唯一会读写 `device_version` 的 `resolveStaleExe`
+  只在**通过全部闸门后**、事件落库前执行。非法 tag（400）、单设备 429、日闸门满/`paused=1`（204）
+  均不写 `device_version` / `events`（204 仅按既有节流批量记 `gate.dropped`，计数口径不变）；
+  合法事件首见/升级/降级仍正常写 `device_version` 且 `version_below_max` 准确。
 - 与速率限流的 `scope` 不同（`per-device` vs `per-isolate`）→ 可区分；但客户端处理方式相同
   （429 = 唯一可重试的 4xx，读 `Retry-After` 退避）。
 

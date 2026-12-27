@@ -689,9 +689,6 @@ async function handleSend(req: Request, env: Env, _ctx: ExecutionContext) {
   //                         **不依赖**这个列 ⇒ 不丢历史事件。
   const clientStaleExe = data.stale_exe === "1" || data.stale_exe === 1 ? 1 : 0;
   const appVersion = String(data.version ?? "").slice(0, 32);
-  const staleResolved = await resolveStaleExe(env, p.id, appVersion, clientStaleExe);
-  const staleExe = clientStaleExe;              // 只存客户端的标记，服务端不改写
-  const versionBelowMax = staleResolved.belowMax; // 服务端推断另存一列
   // tag 可为空（生命周期事件 app_installed/app_opened 没有 tag，客户端发 ""）；
   // 非空时必须匹配 [A-Za-z0-9_-]{1,32}。
   // ⚠️ 契约要点：早先按 {1,32} 严格校验会把空 tag 判成 400 —— 那会让所有生命周期事件
@@ -758,6 +755,15 @@ async function handleSend(req: Request, env: Env, _ctx: ExecutionContext) {
     await bumpDropped(env, day);
     return new Response(null, { status: 204 });
   }
+
+  // ── 服务端 stale 推断（唯一会在受理路径读/写 device_version 的步骤）──
+  // 必须放在**全部无副作用校验 + 单设备限流 + 日闸门/overBudget/paused 判断之后**：
+  // 400（bad_tag/bad_tag_value 等）、429、204 丢弃路径绝不能写 device_version。
+  // 仅对真正进入落库 batch 的合法事件执行，语义与原先一致：
+  // 首次见到该设备 → INSERT；版本升级 → UPDATE max_version；版本更低 → belowMax=1。
+  const staleResolved = await resolveStaleExe(env, p.id, appVersion, clientStaleExe);
+  const staleExe = clientStaleExe;              // 只存客户端的标记，服务端不改写
+  const versionBelowMax = staleResolved.belowMax; // 服务端推断另存一列
 
   // ── 落库：一次 batch 往返 ──
   // 闸门计数与事件写入放在**同一个 batch**里 —— 不增加往返次数，
