@@ -509,32 +509,38 @@ async function storeScreenshots(env: FeedbackEnv, input: FeedbackInput, createdA
 }
 
 // ── 反馈通道闸门（独立日闸门 + 全局 paused 检查）────────────────
-interface FeedbackGateState {
-  paused: number;
-  reqCount: number;
-  dropped: number;
-}
-
-async function readFeedbackGateState(env: FeedbackEnv, day: string): Promise<FeedbackGateState> {
+async function readFeedbackGatePaused(env: FeedbackEnv, day: string): Promise<number> {
   // paused 来自遥测的全局存储闸门（gate <day> 行）：清理跟不上写入时，反馈也不能继续写库。
   const main = await env.DB.prepare(
     `SELECT paused FROM gate WHERE day = ?1`,
   ).bind(day).first<{ paused: number }>();
-  // 独立日闸门：gate 表里的 `feedback:<day>` 行（req_count = 已受理反馈请求数）。
-  const fb = await env.DB.prepare(
-    `SELECT req_count, dropped FROM gate WHERE day = ?1`,
-  ).bind(feedbackGateDayKey(day)).first<{ req_count: number; dropped: number }>();
-  return {
-    paused: Number(main?.paused ?? 0),
-    reqCount: Number(fb?.req_count ?? 0),
-    dropped: Number(fb?.dropped ?? 0),
-  };
+  return Number(main?.paused ?? 0);
 }
 
-async function bumpFeedbackGate(env: FeedbackEnv, day: string): Promise<void> {
-  await env.DB.prepare(
+/**
+ * 原子「检查并占用」反馈独立日闸门名额（单条条件 UPSERT）。
+ * - `feedback:<day>` 行不存在：插入 req_count=1（前提 gateLimit >= 1，resolveLimit 已保证）。
+ * - 行存在且 req_count < gateLimit：req_count+1，meta.changes=1 → 占额成功。
+ * - 行存在且 req_count >= gateLimit：WHERE 为假 → 不更新，meta.changes=0 → 当日已满。
+ * 并发请求由 D1/SQLite 串行执行该语句，绝不会让 req_count 超过 gateLimit；
+ * 跨 UTC 日直接落到新的 `feedback:<day>` 行，旧日行保留不串扰（自动重置）。
+ * D1 不支持交互式事务：占额先于读体/写库，后续请求校验失败或 INSERT 失败时用
+ * releaseFeedbackGate 补偿递减（不残留多占额）。
+ */
+async function reserveFeedbackGate(env: FeedbackEnv, day: string, limit: number): Promise<boolean> {
+  const res = await env.DB.prepare(
     `INSERT INTO gate (day, req_count, evt_count, dropped, paused) VALUES (?1,1,0,0,0)
-     ON CONFLICT(day) DO UPDATE SET req_count = req_count + 1`,
+     ON CONFLICT(day) DO UPDATE SET req_count = gate.req_count + 1
+     WHERE gate.req_count < ?2`,
+  ).bind(feedbackGateDayKey(day), limit).run();
+  return (res.meta?.changes ?? 0) === 1;
+}
+
+/** 补偿释放已占用的反馈日闸门名额（同一 day key；跨日不会误减新一天计数）。 */
+async function releaseFeedbackGate(env: FeedbackEnv, day: string): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE gate SET req_count = CASE WHEN req_count > 0 THEN req_count - 1 ELSE 0 END
+      WHERE day = ?1`,
   ).bind(feedbackGateDayKey(day)).run();
 }
 
@@ -583,10 +589,9 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
     });
   }
 
-  // 2.5) 反馈通道闸门：独立日上限 + 全局 paused 检查（放在读体/写库之前）
+  // 2.5) 反馈通道闸门：全局 paused 检查 + **原子占用**独立日名额（放在读体/写库之前）
   const day = new Date().toISOString().slice(0, 10);
-  const gate = await readFeedbackGateState(env, day);
-  if (gate.paused === 1) {
+  if ((await readFeedbackGatePaused(env, day)) === 1) {
     console.warn("[feedback] 存储闸门 paused=1 → 拒收反馈（503）");
     return json(503, {
       ok: false,
@@ -595,9 +600,10 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
     });
   }
   const gateLimit = resolveFeedbackGateLimit(env);
-  if (gate.reqCount >= gateLimit) {
+  const reserved = await reserveFeedbackGate(env, day, gateLimit);
+  if (!reserved) {
     const retryAfter = retryAfterUntilNextUtcDay();
-    console.warn(`[feedback] 日闸门触顶（${gate.reqCount}/${gateLimit}）→ 429，Retry-After=${retryAfter}s`);
+    console.warn(`[feedback] 日闸门触顶（上限 ${gateLimit}/天）→ 429，Retry-After=${retryAfter}s`);
     return new Response(
       JSON.stringify({
         ok: false,
@@ -615,10 +621,20 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
       },
     );
   }
+  // 占额之后任一失败路径（请求体/校验/设备限流/入库失败）都要补偿释放，避免残留多占额。
+  const releaseReservation = async () => {
+    try {
+      await releaseFeedbackGate(env, day);
+    } catch (err) {
+      // 补偿失败只会少受理（占额残留到当日结束，有界、绝不超限），不掩盖原始错误。
+      console.error("[feedback] 释放日闸门占额失败（占额将保留到当日结束）：", err);
+    }
+  };
 
   // 3) 请求体上限（契约 4MB）
   const read = await readBodyLimited(req, MAX_BODY);
   if (!read.ok) {
+    await releaseReservation();
     return json(400, {
       ok: false,
       error: "too_large",
@@ -630,6 +646,7 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   try {
     parsed = JSON.parse(read.text);
   } catch {
+    await releaseReservation();
     return json(400, { ok: false, error: "bad_json", message: "请求体不是合法 JSON。" });
   }
 
@@ -637,6 +654,7 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   const websiteIds = Array.from(new Set([env.WEBSITE_ID, "robot-backup-checker"]));
   const checked = validateFeedback(parsed, websiteIds);
   if (!checked.ok) {
+    await releaseReservation();
     return json(400, { ok: false, error: "invalid", message: checked.error });
   }
   const input = checked.value;
@@ -653,6 +671,7 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   if (input.device_id) {
     const dev = takeDeviceToken(input.device_id, perHour);
     if (!dev.ok) {
+      await releaseReservation();
       return json(429, {
         ok: false,
         error: "rate_limited",
@@ -670,6 +689,7 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
     const ip = (req.headers.get("cf-connecting-ip") ?? "").trim() || "unknown";
     const dev = takeDeviceToken(`nodevice:${ip}`, effectiveLimit);
     if (!dev.ok) {
+      await releaseReservation();
       return json(429, {
         ok: false,
         error: "rate_limited",
@@ -688,34 +708,48 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   // 可选关联登录态 user_id：**只信任有效 Bearer 解析出的 verified user_id**。
   // 请求体里的 user_id 是客户端自报，不可信：匿名/无效/吊销 token 时一律忽略（存空串），
   // 有效 Bearer 时也以 token 用户为准（body 里填了别的 user_id 也不采纳）；未登录绝不阻断反馈提交。
-  const resolvedUserId = await resolveOptionalBearerUserId(req, env.DB);
+  let resolvedUserId: string;
+  try {
+    resolvedUserId = await resolveOptionalBearerUserId(req, env.DB);
+  } catch (err) {
+    // 入库尚未发生：补偿释放日闸门名额后再抛给顶层统一 503。
+    await releaseReservation();
+    throw err;
+  }
   const plannedShots = input.screenshots.length;
-  const inserted = await env.DB.prepare(
-    `INSERT INTO feedbacks
-       (feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, user_id,
-        app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note,
-        created_at, updated_at)
-     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'open','',?17,?17)
-     ON CONFLICT(feedback_id) DO NOTHING`,
-  ).bind(
-    input.feedback_id,
-    input.device_id,
-    input.kind,
-    input.title,
-    input.description,
-    input.contact,
-    input.reporter,
-    input.user_name,
-    input.user_email,
-    resolvedUserId,
-    input.app_version,
-    input.os_info,
-    input.page,
-    input.last_error,
-    plannedShots,
-    note,
-    now,
-  ).run();
+  let inserted: D1Result;
+  try {
+    inserted = await env.DB.prepare(
+      `INSERT INTO feedbacks
+         (feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, user_id,
+          app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note,
+          created_at, updated_at)
+       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'open','',?17,?17)
+       ON CONFLICT(feedback_id) DO NOTHING`,
+    ).bind(
+      input.feedback_id,
+      input.device_id,
+      input.kind,
+      input.title,
+      input.description,
+      input.contact,
+      input.reporter,
+      input.user_name,
+      input.user_email,
+      resolvedUserId,
+      input.app_version,
+      input.os_info,
+      input.page,
+      input.last_error,
+      plannedShots,
+      note,
+      now,
+    ).run();
+  } catch (err) {
+    // 主表 INSERT 失败（未入库）：补偿释放占额，不残留多占。
+    await releaseReservation();
+    throw err;
+  }
 
   const created = (inserted.meta?.changes ?? 0) > 0;
   let screenshotCount = 0;
@@ -747,8 +781,8 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
           .bind(input.feedback_id).first<{ created_at: number }>())?.created_at ?? now,
       );
 
-  // 7) 独立日闸门计数（受理的反馈请求数；放在写入之后，失败不掩盖已入库结果）
-  await bumpFeedbackGate(env, day);
+  // 7) 日闸门名额已在写入前原子占用；受理成功（201 新建 / 200 幂等重提）保留占额，
+  //    口径与旧版一致：每个受理的反馈请求计 1 次（含幂等重放）。
 
   return json(created ? 201 : 200, {
     ok: true,

@@ -1,5 +1,41 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.25 变更（2026-12-27，C7 反馈独立日闸门原子占额 + 失败补偿）**：
+> 旧实现「先两次 SELECT 读 `gate` 计数 → 检查 `req_count >= gateLimit` → 读体/校验/入库 → 写入后才 `bumpFeedbackGate`」
+> 是非原子的读后写：并发请求都读到未触顶计数，可一起穿透 `FEEDBACK_GATE_PER_DAY`。
+> 旧代码复现：`FEEDBACK_GATE_PER_DAY="2"` 时 5 个并发合法 `POST /api/feedback` 全部 `201`、入库 5 条
+> （应为 2 个 201 + 3 个 429）；25 并发在 gate=7 下全部 201 入库 25 条。
+> - **修复（`telemetry-receiver/src/feedback.ts`）**：把日闸门「检查并占用」合并为**单条原子条件写**，
+>   在读取请求体/写入反馈之前用小 `meta.changes === 1` 判定是否占额成功：
+>   `INSERT INTO gate (day, req_count, evt_count, dropped, paused) VALUES (?1,1,0,0,0)
+>    ON CONFLICT(day) DO UPDATE SET req_count = gate.req_count + 1 WHERE gate.req_count < ?2`
+>   （`day = "feedback:<UTC 日>"`，与其他闸门行互不挤占；行存在且已满时 `WHERE` 为假、不更新 → 返回
+>   **429 `scope:"daily-gate"` + `Retry-After`**；新的一天自然落到新的 `feedback:<day>` 行自动重置）。
+>   `gate.paused=1` 仍先判 → **503 `gate_paused`** 且不占额；paused 检查与占额仍是两步（paused 属
+>   既有存储闸门语义，不在本题范围改）。
+> - **失败补偿（D1 无交互式事务的取舍）**：占额之后任一失败路径（请求体超 4MB/非法 JSON/字段校验 400、
+>   单设备/无设备内存限流 429、Bearer 解析或主表 `INSERT INTO feedbacks` 抛错）都执行
+>   `UPDATE gate SET req_count = CASE WHEN req_count > 0 THEN req_count - 1 ELSE 0 END WHERE day = ?1`
+>   补偿释放，不残留多占额；已受理成功（201 新建 / 200 幂等重提）保留占额、不再在写入后二次 bump。
+>   采用「先原子占额 + 显式补偿」而非把 gate 与 feedback 放同一 `batch`：日闸门须在**读体之前**就能
+>   拦截洪峰（与既有顺序一致），且截图可能写 R2，不在 D1 batch 内；极端进程中断最多让本次占额残留到
+>   当日 UTC 结束（有界、绝不超限、不影响次日），补偿步骤自身失败只记日志、不掩盖原始错误。
+> - **口径不变**：`gate.req_count` 继续表示「已受理的反馈请求数」，幂等重提（`feedback_id` 冲突返回 200）
+>   仍计一次受理请求（与原实现一致，已在测试中明确断言）；正常串行 201/200、闸门满 429、`Retry-After`
+>   到次日 UTC 00:00、跨 UTC 日重置、`paused`/总开关/校验/限流优先级、既有字段语义与 `/healthz`
+>   `feedback_gate_*` 观测口径均不变；无需新表/新迁移。
+> - **测试（正 + 负，防假绿）**：新增 `telemetry-receiver/test/feedback-concurrency.test.ts`（已纳入
+>   `npm test`），用 `node:sqlite` 真实 D1 适配器 `interleave` 模式 + `Promise.all` 制造 await 交错，
+>   断言 HTTP 状态与 DB 最终状态：① gate=2 时 5 并发恰 2×201 + 3×429（429 均为 `daily-gate` 且带
+>   `Retry-After`），`feedbacks` 恰 2 条且正是 201 的两条，gate 计数=2，再来一条仍 429；② gate=7 时
+>   25 并发恰 7×201 + 18×429、DB 7 条、计数不超限；③ 顺序 201 → 幂等重提 200（仍计一次受理）→ 第 3 条
+>   429 回归，DB 1 条且截图仍 1 张；④ 跨 UTC 日重置：昨日 `feedback:<day>` 已满不阻塞今日，今日独立
+>   计 2 后第 3 条 429，昨日行保持原值；⑤ 失败补偿：非法 JSON/校验 400、设备限流 429 后 gate 计数
+>   归零/不残留，其他设备仍可用满名额；⑥ 模拟主表 `INSERT` 抛错 → 503、反馈 0 条、占额归零，重试
+>   成功 201 且计 1，超限后再发 429。旧代码在新用例上 5 并发得到 `201,201,201,201,201`（5 条入库）、
+>   25 并发得到 25×201，均红；修复后 `npm run check` 与 `npm test` 全部通过。
+> - 未部署、不改生产数据/配置，不改 OTP/R2/rollup/迁移/CSV 与其它链路。
+
 > **v1.24 变更（2026-12-27，C8 畸形截图元素不再 503 + C9 CSV 导出公式注入中和）**：
 > - **C8 畸形截图元素只跳图不丢正文**：`telemetry-receiver/src/feedback.ts` 的 `validateFeedback`
 >   在逐张校验截图前先判定元素是否为**非 null、非数组的对象**；`screenshots:[null]`、`[1]`、`["str"]`、`[[]]`、
