@@ -574,3 +574,50 @@ test("Refresh / Logout / Profile / Avatar (300KB & 150KB & MIME 校验) / Privac
     db.close();
   }
 });
+
+test("验证码邮件发信地址：env.MAIL_FROM / MAIL_REPLY_TO 透传到 Resend 请求体", async () => {
+  const { db, env } = await setupEnv();
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  // 不注入 __EMAIL_SENDER → 走真实 ResendEmailSender；只把出站 fetch 换成内存桩，不发真邮件
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+    return new Response(JSON.stringify({ id: "stub" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as typeof fetch;
+  try {
+    // 1) 未配置 MAIL_FROM / MAIL_REPLY_TO → 缺省 no-reply 根域，不带 reply_to
+    const r1 = await worker.fetch(
+      reqJson("/api/auth/otp/send", "POST", { channel: "email", target: "dflt@example.com", device_id: DEVICE_ID }),
+      { ...env, __EMAIL_SENDER: undefined, RESEND_API_KEY: "test-key" },
+      ctx,
+    );
+    assert.equal(r1.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "https://api.resend.com/emails");
+    assert.equal(calls[0].body.from, "机器人程序检查&转换工具 <noreply@misakanet.org>");
+    assert.ok(!("reply_to" in calls[0].body));
+
+    // 2) 配置后 → from / reply_to 用配置值
+    const r2 = await worker.fetch(
+      reqJson("/api/auth/otp/send", "POST", { channel: "email", target: "cfg@example.com", device_id: DEVICE_ID }),
+      {
+        ...env,
+        __EMAIL_SENDER: undefined,
+        RESEND_API_KEY: "test-key",
+        MAIL_FROM: "机器人程序检查&转换工具 <login@mail.misakanet.org>",
+        MAIL_REPLY_TO: "support@misakanet.org",
+      },
+      ctx,
+    );
+    assert.equal(r2.status, 200);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].body.from, "机器人程序检查&转换工具 <login@mail.misakanet.org>");
+    assert.equal(calls[1].body.reply_to, "support@misakanet.org");
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.close();
+  }
+});

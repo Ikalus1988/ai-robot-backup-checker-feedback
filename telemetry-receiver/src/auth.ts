@@ -26,6 +26,11 @@ export interface AuthEnv {
   RESEND_API_KEY?: string;
   OTP_HMAC_SECRET?: string;
   LEASE_SIGNING_KEY?: string;
+  /** 发件人（可选，[vars]，非 secret）。不配 = email.ts 的 DEFAULT_FROM（no-reply 根域，现状）。
+   *  ⚠️ 切换到发信子域前必须先配好该子域的 SPF/DKIM/DMARC 并在 Resend 验证，否则验证码邮件全量拒发。 */
+  MAIL_FROM?: string;
+  /** 回信地址（可选，[vars]，非 secret）。配置后验证码邮件带 reply_to，收件人可直接回信 */
+  MAIL_REPLY_TO?: string;
   /** 仅限本地测试开启（DEV_OTP_ECHO=1），生产严禁配置 */
   DEV_OTP_ECHO?: string;
   /** 测试注入自定义邮件发送器（生产不传，默认 ResendEmailSender） */
@@ -414,7 +419,7 @@ export async function handleOtpSend(req: Request, env: AuthEnv): Promise<Respons
   const sender: EmailSender | null = env.__EMAIL_SENDER
     ? env.__EMAIL_SENDER
     : env.RESEND_API_KEY
-      ? new ResendEmailSender(env.RESEND_API_KEY)
+      ? new ResendEmailSender(env.RESEND_API_KEY, env.MAIL_FROM, env.MAIL_REPLY_TO)
       : null;
 
   if (!sender && !devEcho) {

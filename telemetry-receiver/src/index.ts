@@ -94,6 +94,10 @@ export interface Env {
   RESEND_API_KEY?: string;
   OTP_HMAC_SECRET?: string;
   LEASE_SIGNING_KEY?: string;
+  /** 验证码邮件发件人 / 回信地址（可选，走 [vars]，不是 secret）。不配 = 保持现状（no-reply 根域、不带 reply_to）。
+   *  ⚠️ 换发信子域前先配好 SPF/DKIM/DMARC 并在 Resend 验证，否则验证码邮件全量拒发。 */
+  MAIL_FROM?: string;
+  MAIL_REPLY_TO?: string;
   /** 仅限本地单测/开发联调（DEV_OTP_ECHO=1），生产严禁配置 */
   DEV_OTP_ECHO?: string;
   /** 测试注入自定义邮件发送器 */

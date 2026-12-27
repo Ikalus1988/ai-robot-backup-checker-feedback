@@ -1,5 +1,19 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.16 变更（2026-12-27，验证码邮件发信地址可配置 + reply_to）**：
+> 按送达性建议调整验证码邮件的发信通道：**代码只提供可配置能力，缺省保持现状，未部署、未改 DNS、未动凭据**。
+> - 新增 `[vars] MAIL_FROM`（可选）：`auth.ts` 构造 `ResendEmailSender` 时传入；不配 = 缺省
+>   `机器人程序检查&转换工具 <noreply@misakanet.org>`（线上现状，逐字不变）。
+> - 新增 `[vars] MAIL_REPLY_TO`（可选）：配置后 Resend 请求体带 `reply_to`；未配置**不传该字段**（不传空串）。
+> - 正文：只有回信真能到人时（配了 `MAIL_REPLY_TO`，**或** `MAIL_FROM` 本地部分不含 no-reply）
+>   才写「如非本人操作，请忽略此邮件；如有疑问或需举报滥用，可直接回复本邮件。」（text 与 html 同一句）；
+>   缺省（no-reply + 无 reply_to）时正文保持原文，不承诺一个收不到回信的通道。
+> - 目标形态（**最终地址由 owner 定**）：发信子域建议 `mail.misakanet.org`；From 本地部分**不得含 no-reply**、
+>   须可收信，如 `机器人程序检查&转换工具 <login@mail.misakanet.org>`；`MAIL_REPLY_TO` 可设 `support@misakanet.org`。
+> - ⚠️ **上线顺序（硬约束）**：先在 Resend 验证发信子域并配好该子域的 SPF/DKIM/DMARC → 再设 `MAIL_FROM` → 再部署。
+>   from 指向未验证域名时 Resend 会拒发，**生产验证码邮件全量失败**。因此缺省值不得改成子域地址。
+> - owner 待办：见 `telemetry-receiver/README.md`「还没做完的」与 `telemetry-receiver/wrangler.toml.example` 的 `[vars]` 注释。
+
 > **v1.15 变更（2026-12-27，反馈通道闸门/健康度/CI/保留期清理）**：
 > `POST /api/feedback` 在原有鉴权与限流之上补齐**独立日闸门 + `paused` 检查**：
 > - 鉴权不变：普通用户不带 `X-Ingest-Key` 放行；带**错** key → `401`；带 key 但服务端未配 `INGEST_KEY` → `500`。
