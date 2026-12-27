@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.24**，含反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.25**，含反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -290,11 +290,31 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 - **缺 `device_id` 不再跳过限流**：改走更严的来源桶（按 CF `cf-connecting-ip` 的内存计数，
   **不落 IP 入库**），上限 `FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR`（默认 5）与设备上限取较小值；
   超限 **429**（`scope:"no-device"`）。
-- **独立日闸门 + paused 检查**（写库前读 D1）：
-  - `gate.paused=1`（遥测存储闸门）→ **503 `gate_paused`**；
+- **独立日闸门 + paused 检查**（读取请求体/写库之前）：
+  - `gate.paused=1`（遥测存储闸门）→ **503 `gate_paused`**（不占当日反馈名额）；
   - 反馈独立计数复用 `gate` 表的独立行 `day = "feedback:YYYY-MM-DD"`（与 `/api/send` 的日闸门互不挤占），
     每日上限 `FEEDBACK_GATE_PER_DAY`（默认 100）→ 超出 **429 `scope:"daily-gate"` + `Retry-After`（到次日 UTC 00:00 的秒数）**；
+  - 名额通过**单条原子条件 UPSERT**占用（`meta.changes === 1` 才算成功，见下节）；
   - 无需新表/新迁移（复用现有 `gate` 表）。
+
+### 反馈日闸门原子占额与补偿（v1.25）
+
+- **原子占额**：`INSERT INTO gate (day, req_count, evt_count, dropped, paused) VALUES (?1,1,0,0,0)
+  ON CONFLICT(day) DO UPDATE SET req_count = gate.req_count + 1 WHERE gate.req_count < ?2`
+  （`day = "feedback:<UTC 日>"`）。行不存在则新建计数 1；未满则 +1；已满则 `WHERE` 为假不更新、
+  `meta.changes=0` → 返回 429 `daily-gate`。并发请求由 D1/SQLite 串行执行该语句，绝不让
+  `req_count` 超过 `FEEDBACK_GATE_PER_DAY`；跨 UTC 日直接落到新一天的行（旧日行原样保留）自动重置。
+- **占额先于读体/写库**：占额成功后若请求体超限/非法 JSON/字段校验 400、设备或无设备内存限流 429、
+  Bearer 解析或主表 `INSERT INTO feedbacks` 抛错，均用
+  `UPDATE gate SET req_count = CASE WHEN req_count > 0 THEN req_count - 1 ELSE 0 END WHERE day = ?1`
+  补偿释放，不残留多占额；已受理成功（201 新建 / 200 幂等重提）保留占额，不再在写入后二次计数。
+- **口径不变**：`gate.req_count` 仍是「已受理的反馈请求数」，幂等重提（同 `feedback_id` 返回 200）也计一次；
+  补偿自身失败只记日志（占额最多残留到当日结束，有界、绝不超限）。D1 无交互式事务，故采用
+  「先原子占额 + 显式补偿」而非跨语句 batch；极端中断不会导致超额入库。
+- **回归测试**：`test/feedback-concurrency.test.ts` 用 `node:sqlite` 真实 D1 适配器（`interleave` 模式）
+  + `Promise.all` 真实并发，断言 HTTP 状态与 DB 最终状态：gate=2 时 5 并发恰 2×201 + 3×429 且 DB 恰 2 条、
+  gate=7 时 25 并发恰 7×201 + 18×429、顺序/幂等重提口径、跨 UTC 日重置、400/429/INSERT 失败补偿不残留占额，
+  均已纳入 `npm test`。
 - 通道总开关 `FEEDBACK_ENABLED`（默认开；`0`/`false`/`off` 关闭 → 503 `feedback_disabled`）。
 
 ### 保留期清理（反馈里的 PII）
