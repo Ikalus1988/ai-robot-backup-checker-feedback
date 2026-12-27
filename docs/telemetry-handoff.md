@@ -1,5 +1,22 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.18 变更（2026-12-27，`device_version` 保留期 dry-run + 纳入 `store_mb` 估算）**：
+> `device_version` 默认**永不自动清理**，cron 新增 **dry-run 只计数**：
+> - 候选口径：`updated_at` 早于 `RETENTION_DAYS` 截止时间，**且该设备在截止时间之后没有任何事件**。
+>   加后者是为了避免删掉仍活跃（只是未升级、`updated_at` 很旧）设备的行而破坏 `by_device_max`
+>   的 `events JOIN device_version` 版本归并语义；设备日后回来时 `resolveStaleExe` 会自动重建行。
+> - cron 写日志 `[device-version-cleanup] dry-run（未删除）：candidates=… deleted=0 oldest_updated_at=…`，
+>   默认不执行任何 `DELETE`。真删路径需 owner 显式配置 `DEVICE_VERSION_RETENTION_DELETE=1`
+>   （默认关闭/"0"，且使用与 dry-run 完全一致的保守候选口径）。
+> - `/healthz` 新增只读字段（既有字段不变）：`device_version_retention_days`、
+>   `device_version_cleanup_candidates`、`device_version_oldest_updated_at`、
+>   `device_version_cleanup_delete_enabled`。
+> - `store_mb` 的 `estimated` 估算纳入 `device_version`（`LENGTH(device_id)+LENGTH(max_version)`），
+>   与其它表的内容长度估算口径一致。
+> - 新增 `test/device-version.test.ts` 正反用例：新/旧/边界/近期活跃保护计数、默认 cron 后行数不减少、
+>   显式开关只删安全候选、healthz 新字段与 `store_mb` 包含该表、既有清理与 healthz 字段不回归。
+> - 未部署、不改生产数据。
+
 > **v1.17 变更（2026-12-27，`?token=` 成功路径弃用提示与凭据卫生）**：
 > 看板口令仍优先 `Authorization: Bearer` 头，兼容 `?token=`；鉴权逻辑、Bearer 路径、
 > 401/错误码与响应体一律不变。

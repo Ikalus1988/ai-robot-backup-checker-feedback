@@ -94,6 +94,10 @@ FEEDBACK_ENABLED = "true"
 FEEDBACK_RETENTION_DAYS = "90"
 FEEDBACK_RETENTION_DELETE = "0"
 
+# device_version 保留期 dry-run（v1.18）：默认只统计候选、不删除，healthz 暴露 device_version_* 只读字段
+# ⚠️ 真正删除 device_version 属 owner 决定：确认后再置 "1" 启用（默认 "0" 绝不自动删数据）
+DEVICE_VERSION_RETENTION_DELETE = "0"
+
 [observability]
 enabled = true
 

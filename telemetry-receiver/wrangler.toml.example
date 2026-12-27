@@ -62,6 +62,8 @@ FEEDBACK_ENABLED = "true"
 FEEDBACK_RETENTION_DAYS = "90"
 # ⚠️ 真正删除生产反馈 PII 属 owner 决定：默认 "0" 仅 dry-run 计数，确认后再置 "1" 启用
 FEEDBACK_RETENTION_DELETE = "0"
+# device_version 保留期 dry-run：默认 "0" 仅统计不删除；生产真删需 owner 明确确认后置 "1"
+DEVICE_VERSION_RETENTION_DELETE = "0"
 
 [observability]
 enabled = true

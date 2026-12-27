@@ -87,6 +87,8 @@ export interface Env {
   FEEDBACK_RETENTION_DAYS?: string;
   /** 是否真正执行反馈保留期删除（默认关闭 = dry-run；owner 确认后再置 "1"） */
   FEEDBACK_RETENTION_DELETE?: string;
+  /** 是否真正执行 device_version 保留期删除（默认关闭 = dry-run；owner 确认后再置 "1"） */
+  DEVICE_VERSION_RETENTION_DELETE?: string;
   /** 可选：R2 bucket（存反馈截图）。绑了就优先用它，否则落 D1。 */
   FEEDBACK_BUCKET?: R2Bucket;
   /** v6.37.0 账号认证与离线许可（全部走 wrangler secret put，不入仓） */
@@ -1135,6 +1137,16 @@ async function readStoreSize(env: Env): Promise<{ mb: number | null; source: str
     } catch (err) {
       console.warn("[store] 反馈表体积估算不可用（表可能尚未创建）：", err instanceof Error ? err.message : err);
     }
+    // device_version 每台设备一行，同样占 D1 空间，必须纳入 store_mb 估算；
+    // 表缺失时单独兜底，不影响其它表的估算。
+    try {
+      const dv = await env.DB.prepare(
+        `SELECT COALESCE(SUM(LENGTH(device_id)+LENGTH(max_version)),0) AS bytes FROM device_version`,
+      ).first<{ bytes: number }>();
+      bytes += Number(dv?.bytes ?? 0);
+    } catch (err) {
+      console.warn("[store] device_version 体积估算不可用（表可能尚未创建）：", err instanceof Error ? err.message : err);
+    }
     if (Number.isFinite(bytes)) {
       return { mb: Math.round((bytes / 1048576) * 100) / 100, source: "estimated" };
     }
@@ -1142,6 +1154,105 @@ async function readStoreSize(env: Env): Promise<{ mb: number | null; source: str
     console.error("[store] 存储大小估算失败：", err instanceof Error ? err.message : err);
   }
   return { mb: null, source: "unavailable" };
+}
+
+// ── device_version 保留期清理（默认 dry-run 只计数，不真删）──────
+// 口径：updated_at 早于 RETENTION_DAYS 截止时间，且该设备在截止时间之后**没有任何事件**。
+// 为什么要加「截止时间之后无事件」这一条：by_device_max 口径用
+// events JOIN device_version 推断每台设备的当前版本；如果设备仍在活跃（只是版本没升级，
+// 所以 updated_at 很旧），删掉它的 device_version 行会让它的事件从版本维度消失。
+// 只把「版本行老化且近期无事件」的设备列为候选，才能保证即使将来 owner 打开真删开关，
+// 也不会破坏当前窗口的版本归并语义；设备日后回来时 resolveStaleExe 会自动重建行。
+// 默认永不真删：DEVICE_VERSION_RETENTION_DELETE 缺失/非 "1" 时只计数并打日志。
+export interface DeviceVersionCleanupOptions {
+  retentionDays?: number;
+  dryRun?: boolean;
+  now?: number;
+}
+
+export interface DeviceVersionCleanupResult {
+  retention_days: number;
+  dry_run: boolean;
+  cutoff: number;
+  candidates: number;
+  deleted: number;
+  oldest_updated_at: number | null;
+}
+
+/** 默认 false（dry-run）：真正删除 device_version 需要 owner 显式确认并置 "1"。 */
+export function resolveDeviceVersionRetentionDelete(env: Env): boolean {
+  const raw = env.DEVICE_VERSION_RETENTION_DELETE;
+  if (raw === undefined || raw === null || raw.trim() === "") return false;
+  const v = raw.trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes" || v === "on";
+}
+
+export async function countDeviceVersionCleanupCandidates(
+  env: Env,
+  cutoff: number,
+): Promise<{ candidates: number; oldest_updated_at: number | null }> {
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS c, MIN(updated_at) AS oldest
+       FROM device_version
+      WHERE updated_at < ?1
+        AND device_id NOT IN (SELECT device_id FROM events WHERE ts >= ?1)`,
+  ).bind(cutoff).first<{ c: number; oldest: number | null }>();
+  return {
+    candidates: Number(row?.c ?? 0),
+    oldest_updated_at: row?.oldest === null || row?.oldest === undefined ? null : Number(row.oldest),
+  };
+}
+
+/**
+ * 统计（dry-run 默认）或删除超期的 device_version 行。
+ * dry-run 只统计「可清理条数 / 最老时间」，绝不执行 DELETE；
+ * 仅当显式传 dryRun=false（由 DEVICE_VERSION_RETENTION_DELETE=1 驱动）才真删，且使用同一候选口径。
+ */
+export async function cleanupDeviceVersion(
+  env: Env,
+  opts: DeviceVersionCleanupOptions = {},
+): Promise<DeviceVersionCleanupResult> {
+  const retentionDays = opts.retentionDays ?? requirePositiveInt(env, "RETENTION_DAYS");
+  const dryRun = opts.dryRun ?? !resolveDeviceVersionRetentionDelete(env);
+  const now = opts.now ?? Math.floor(Date.now() / 1000);
+  const cutoff = now - retentionDays * 86400;
+  const stats = await countDeviceVersionCleanupCandidates(env, cutoff);
+
+  if (dryRun) {
+    return {
+      retention_days: retentionDays,
+      dry_run: true,
+      cutoff,
+      candidates: stats.candidates,
+      deleted: 0,
+      oldest_updated_at: stats.oldest_updated_at,
+    };
+  }
+
+  let deleted = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = await env.DB.prepare(
+      `DELETE FROM device_version
+        WHERE device_id IN (
+          SELECT device_id FROM device_version
+           WHERE updated_at < ?1
+             AND device_id NOT IN (SELECT device_id FROM events WHERE ts >= ?1)
+           LIMIT 500
+        )`,
+    ).bind(cutoff).run();
+    const changes = Number(r.meta?.changes ?? 0);
+    deleted += changes;
+    if (changes < 500) break;
+  }
+
+  return {
+    retention_days: retentionDays,
+    dry_run: false,
+    cutoff,
+    candidates: stats.candidates,
+    deleted,
+    oldest_updated_at: stats.oldest_updated_at,
+  };
 }
 
 // ── 健康检查：给监控看闸门用量 ────────────────────────────────
@@ -1192,6 +1303,19 @@ async function handleHealth(env: Env) {
   const feedbackGateLimit = resolveFeedbackGateLimit(env);
   const feedbackRetentionDays = resolveFeedbackRetentionDays(env);
   const feedbackCleanupDelete = resolveFeedbackRetentionDelete(env);
+  // device_version 保留期候选（只读观测）：默认不删，这里只暴露「可清理条数 / 最老时间」。
+  // 表缺失/查询失败时降级为 0/null，不让 /healthz 挂掉。
+  const deviceVersionCleanupDelete = resolveDeviceVersionRetentionDelete(env);
+  let deviceVersionCandidates = 0;
+  let deviceVersionOldest: number | null = null;
+  try {
+    const dvCutoff = Math.floor(Date.now() / 1000) - retention * 86400;
+    const dvStats = await countDeviceVersionCleanupCandidates(env, dvCutoff);
+    deviceVersionCandidates = dvStats.candidates;
+    deviceVersionOldest = dvStats.oldest_updated_at;
+  } catch (err) {
+    console.warn("[health] device_version 清理候选统计不可用：", err instanceof Error ? err.message : err);
+  }
   // D1 里的计数是全局精确的（受理路径每请求都写）。
   // pending_dropped 是本 isolate 尚未落库的丢弃数（节流窗口内），仅供参考。
   return json(200, {
@@ -1219,6 +1343,11 @@ async function handleHealth(env: Env) {
     feedback_gate_paused: g.paused === 1,
     feedback_retention_days: feedbackRetentionDays,
     feedback_cleanup_delete_enabled: feedbackCleanupDelete,
+    // device_version 保留期 dry-run 观测（默认不删；新增字段，不改变既有字段）
+    device_version_retention_days: retention,
+    device_version_cleanup_candidates: deviceVersionCandidates,
+    device_version_oldest_updated_at: deviceVersionOldest,
+    device_version_cleanup_delete_enabled: deviceVersionCleanupDelete,
     // 限流配置（注意是 per-isolate，不是全局精确）
     rate_limit_per_min: resolveRateLimit(env),
     rate_limit_scope: "per-isolate",
@@ -1457,6 +1586,21 @@ async function rollupAndCleanup(env: Env) {
     );
   } catch (err) {
     console.error("[feedback-cleanup] 反馈保留期清理失败（不影响 events 聚合/闸门）：", err);
+  }
+
+  // 2.6) device_version 保留期 dry-run：默认只统计可清理条数/最老时间并打日志，绝不真删。
+  //      owner 显式置 DEVICE_VERSION_RETENTION_DELETE=1 才走真删，且口径与 dry-run 完全一致
+  //      （仅 updated_at 超期且截止时间后无事件的设备，避免破坏 by_device_max 版本归并）。
+  try {
+    const dvDelete = resolveDeviceVersionRetentionDelete(env);
+    const dvClean = await cleanupDeviceVersion(env, { retentionDays: retention, dryRun: !dvDelete });
+    console.log(
+      `[device-version-cleanup] ${dvClean.dry_run ? "dry-run（未删除）" : "已删除"}：` +
+        `candidates=${dvClean.candidates} deleted=${dvClean.deleted}` +
+        ` oldest_updated_at=${dvClean.oldest_updated_at ?? "none"}（保留 ${dvClean.retention_days} 天）`,
+    );
+  } catch (err) {
+    console.error("[device-version-cleanup] device_version 保留期统计/清理失败（不影响 events 聚合/闸门）：", err);
   }
 
   // 3) 存储闸门：清理后仍有超期未删的行 → 超过阈值 → 暂停上报（返 204）
