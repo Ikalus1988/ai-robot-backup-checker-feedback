@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.15**，含反馈通道鉴权/限流/闸门/保留期口径）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.17**，含反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -63,6 +63,11 @@ GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置
 
 **401 / 404 都带提示文案**（不是裸字符串）：会直接说明「正确地址是什么」、
 「是缺 token 还是 token 不对」，省掉一轮排查。
+
+**`?token=` 仅作兼容保留**：query 口令鉴权**成功**的响应（`/dashboard?token=` 与管理 API）
+统一附加 `Warning: 299 - "Query-string dashboard token is deprecated; use Authorization: Bearer header"`
+与 `Deprecation: true`，并按 isolate 60s 时间窗口限频打一条 `console.warn`（不记录口令值）。
+`Authorization: Bearer` 成功路径与 401/错误路径不加弃用头，鉴权行为与状态码不变。请改用 header。
 
 ### 响应语义（客户端重试逻辑依赖，不可改）
 
@@ -225,7 +230,7 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 （时间、状态、类型、标题、**提交人（姓名 / 邮箱）**、联系人、版本、页面、截图数）、
 详情（完整描述、最近报错、截图预览、状态一键切换、管理员备注、一键「复制为 Issue Markdown」）、CSV 导出。
 
-管理 API（`Authorization: Bearer <DASHBOARD_TOKEN>`，兼容 `?token=`）：
+管理 API（`Authorization: Bearer <DASHBOARD_TOKEN>`，兼容 `?token=`；query 成功同样带上述弃用响应头）：
 
 | 端点 | 说明 |
 |---|---|

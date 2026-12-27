@@ -1,5 +1,16 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.17 变更（2026-12-27，`?token=` 成功路径弃用提示与凭据卫生）**：
+> 看板口令仍优先 `Authorization: Bearer` 头，兼容 `?token=`；鉴权逻辑、Bearer 路径、
+> 401/错误码与响应体一律不变。
+> - 仅 **query 鉴权成功** 的响应（`GET /dashboard?token=` 与走 `withDashboardAuth` 的管理 API）
+>   统一附加响应头 `Warning: 299 - "Query-string dashboard token is deprecated; use Authorization: Bearer header"`
+>   与 `Deprecation: true`，正文与状态码照常。401 等错误路径不加弃用头。
+> - 成功路径按 isolate **60s 时间窗口限频** 打 `console.warn` 提示改用 Bearer 头（窗口内合并计数，
+>   不逐请求刷屏）；**日志与响应头/正文均不回显、不记录口令值**。
+> - 新增 `test/query-token-deprecation.test.ts` 正反用例：Bearer 成功无弃用头、query 成功带弃用头且响应正常、
+>   告警限频、日志/响应不含口令明文、401/错误路径行为不变。未部署、不改生产数据。
+
 > **v1.16 变更（2026-12-27，看板反馈数口径纠正：优先 user_id + 单一 UKEY 聚合）**：
 > 看板身份聚合键 `UKEY` 改为优先稳定 `user_id`（`u:` 前缀），缺失时依次退到小写邮箱（`e:`）/姓名（`n:`）；
 > 身份范围同时纳入 `user_id` 非空的事件。

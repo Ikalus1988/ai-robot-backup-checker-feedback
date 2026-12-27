@@ -924,7 +924,44 @@ function liveSql(env: Env): string[] {
 // 为什么加 header：query 参数会进 CF 访问日志、浏览器历史、Referer 头
 //（从本页链到别处就会把口令带出去）。query 路径**保留**只为兼容旧书签/旧脚本，
 // 但已在响应文案里标注「建议改用 header」。
+// 成功路径也会在响应头标注弃用（Warning: 299 + Deprecation: true）并限频告警；
+// 只记来源，绝不回显/记录口令值。
 // 比较走常数时间函数（timingSafeEqual），不用 !==。
+const QUERY_TOKEN_WARN_WINDOW_MS = 60_000;
+const QUERY_TOKEN_DEPRECATION_WARNING =
+  '299 - "Query-string dashboard token is deprecated; use Authorization: Bearer header"';
+let lastQueryTokenWarnAt = -Infinity;
+let suppressedQueryTokenWarns = 0;
+
+function warnQueryTokenDeprecated(): void {
+  const now = Date.now();
+  if (now - lastQueryTokenWarnAt < QUERY_TOKEN_WARN_WINDOW_MS) {
+    suppressedQueryTokenWarns += 1;
+    return;
+  }
+  const suppressed = suppressedQueryTokenWarns;
+  suppressedQueryTokenWarns = 0;
+  lastQueryTokenWarnAt = now;
+  console.warn(
+    "[auth] 看板口令通过 URL query 参数传递成功（已弃用：会进入 CF 访问日志 / Referer；请改用 Authorization: Bearer 头）" +
+      (suppressed > 0 ? `；上一窗口已合并 ${suppressed} 条同类告警` : ""),
+  );
+}
+
+/** 仅成功路径走 ?token= 时加弃用响应头；不改状态码/正文，也不回显口令。 */
+function withQueryTokenDeprecation(res: Response, via: "header" | "query" | null): Response {
+  if (via !== "query") return res;
+  warnQueryTokenDeprecated();
+  const headers = new Headers(res.headers);
+  headers.set("Warning", QUERY_TOKEN_DEPRECATION_WARNING);
+  headers.set("Deprecation", "true");
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
 function dashboardTokenFrom(req: Request, url: URL): { token: string | null; via: "header" | "query" | null } {
   const auth = req.headers.get("authorization");
   if (auth) {
@@ -955,7 +992,7 @@ async function withDashboardAuth(
       message: "服务端未配置 DASHBOARD_TOKEN，管理接口拒绝访问。请执行 `wrangler secret put DASHBOARD_TOKEN`。",
     });
   }
-  const { token } = dashboardTokenFrom(req, url);
+  const { token, via } = dashboardTokenFrom(req, url);
   if (token === null || !timingSafeEqual(token, env.DASHBOARD_TOKEN)) {
     console.warn(`[auth] 管理 API 未授权 → 401`);
     return json(401, {
@@ -964,7 +1001,7 @@ async function withDashboardAuth(
       message: "缺少或错误的看板口令。请用 `Authorization: Bearer <口令>` 头（兼容 ?token=）。",
     });
   }
-  return await run();
+  return withQueryTokenDeprecation(await run(), via);
 }
 
 async function handleDashboard(req: Request, url: URL, env: Env) {
@@ -1055,7 +1092,10 @@ async function handleDashboard(req: Request, url: URL, env: Env) {
   const identityHtml = renderIdentityHtml(identity.users, identity.recent);
 
   const html = renderDashboardHtml({ overviewBody: body, identityHtml, today });
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
+  return withQueryTokenDeprecation(
+    new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } }),
+    via,
+  );
 }
 
 // escapeHtml 已下沉到 util.ts（看板/反馈模块共用，避免 index.ts ↔ dashboard.ts 循环 import）
