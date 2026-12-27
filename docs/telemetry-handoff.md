@@ -1,5 +1,31 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.19 变更（2026-12-27，OTP 验证码/发码限流并发竞态修复：原子条件写 + 补偿）**：
+> 修复 `telemetry-receiver/src/auth.ts` 中「先读计数/旧 attempts 快照 → 再写」的并发竞态；
+> 旧实现下 8 个并发错码只把 `attempts` 写成 1，5 个并发同邮箱 `otp/send` 全部 200 并发出 5 封邮件。
+> - **限流桶原子化**：`auth_rate_limits` 检查并占用合并为单条
+>   `INSERT ... ON CONFLICT(bucket_key) DO UPDATE ... WHERE window_start <> excluded.window_start OR count < ?limit`，
+>   以 `meta.changes === 1` 判定是否占额成功；跨小时/跨日窗口在同一语句内重置为 1。
+> - **发码先预留后发信**：先用单条 `INSERT ... SELECT ... WHERE NOT EXISTS (... created_at > now-60)`
+>   原子插入 `consumed=1` 的冷却占位行（并发只有 1 个能插入），再按顺序原子条件占用
+>   同邮箱日限 5 / 单 IP 小时限 10 / 全局日限 90；任一配额失败或邮件发送失败时，删除占位行并
+>   按原窗口补偿递减已占桶（`UPDATE ... SET count=count-1 WHERE bucket_key=? AND window_start=?`），
+>   发信成功后把占位行 `consumed` 置 0 激活。
+> - **校验尝试原子累加**：错误码用单条
+>   `UPDATE ... SET attempts = attempts + 1, consumed = CASE WHEN attempts + 1 >= 5 THEN 1 ELSE consumed END
+>    WHERE id=? AND consumed=0 AND attempts<5`，不再用旧快照覆盖 `attempts`；第 5 次错误同步作废，
+>   之后即使输入正确码也被拒为 `TOO_MANY_ATTEMPTS`；正确码消费也要求 `consumed=0 AND attempts<5`。
+>   单 IP 小时 30 次校验桶同样改为原子条件占用。
+> - **D1 无交互事务的取舍**：单条 SQL 原子保证并发下各桶绝不超额；跨桶预留与发信失败依赖显式补偿，
+>   极端进程中断可能让某个请求已占的配额/冷却占位行残留到窗口结束（有界，且占位行 `consumed=1` 不可校验），
+>   但不会造成超限或可用验证码泄漏。
+> - **测试（正 + 负，防假绿）**：新增 `test/auth-concurrency.test.ts`，使用 `node:sqlite` 真实 D1 适配器
+>   并以 `Promise.all` + 每语句 `setImmediate` 交错制造并发：8 并发错码（最终 `attempts=5/consumed=1`、
+>   正确码也拒绝）、5 并发同邮箱发码（仅 1 个 200）、95 并发跨 IP 全局 90 上限（恰好 90 成功，失败不泄漏）、
+>   并发 IP 小时/校验桶上限、串行成功/发信失败补偿/冷却、跨小时日窗口重置与邮箱日限边界；均已纳入 `npm test`。
+> - 未改 OTP 位数/TTL、未放松任何限流阈值、未改生产配置/部署/数据；新增测试在旧实现上 5 项并发用例失败，
+>   修复后 `npm test` 61/61 通过。
+
 > **v1.18 变更（2026-12-27，`device_version` 保留期 dry-run + 纳入 `store_mb` 估算）**：
 > `device_version` 默认**永不自动清理**，cron 新增 **dry-run 只计数**：
 > - 候选口径：`updated_at` 早于 `RETENTION_DAYS` 截止时间，**且该设备在截止时间之后没有任何事件**。
