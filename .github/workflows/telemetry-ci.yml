@@ -1,0 +1,36 @@
+# 遥测接收端 CI：PR 与 push 时在 telemetry-receiver/ 下跑类型检查 + 全部单测。
+# 单测用 node:sqlite 内存 D1 离线运行，不需要任何 CF 凭据 / 生产访问。
+# 注意：不修改 release.yml（发布产物 workflow 独立）。
+name: Telemetry receiver CI
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: telemetry-receiver
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js（支持 --experimental-transform-types 与 node:sqlite）
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: telemetry-receiver/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --include=dev
+
+      - name: Type check
+        run: npm run check
+
+      - name: Test
+        run: npm test

@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS events (
   stale_exe   INTEGER NOT NULL DEFAULT 0,  -- 客户端标记：该事件来自一个**更旧的 exe 副本**（客户端判定，创建时定格）
   version_below_max INTEGER NOT NULL DEFAULT 0,  -- 服务端推断：本事件版本**低于该设备见过的最高版本**
   user_name   TEXT NOT NULL DEFAULT '',     -- 登录姓名（方案 B：明文独立字段；未登录为空）
-  user_email  TEXT NOT NULL DEFAULT ''      -- 登录邮箱（方案 B：明文独立字段；未登录为空）
+  user_email  TEXT NOT NULL DEFAULT '',     -- 登录邮箱（方案 B：明文独立字段；未登录为空）
+  user_id     TEXT NOT NULL DEFAULT ''      -- 账号系统 user_id（v6.37.0；未登录为空）
 );
 -- 幂等：部分唯一索引，补发风暴重放不会重复计数、也不重复计费
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_event_id ON events(event_id) WHERE event_id <> '';
@@ -75,6 +76,7 @@ CREATE TABLE IF NOT EXISTS feedbacks (
   reporter      TEXT NOT NULL DEFAULT '',
   user_name     TEXT NOT NULL DEFAULT '',
   user_email    TEXT NOT NULL DEFAULT '',
+  user_id       TEXT NOT NULL DEFAULT '',
   app_version   TEXT NOT NULL DEFAULT '',
   os_info       TEXT NOT NULL DEFAULT '',
   page          TEXT NOT NULL DEFAULT '',
@@ -127,3 +129,48 @@ CREATE INDEX IF NOT EXISTS idx_feedback_shots_feedback ON feedback_screenshots(f
 --
 -- 反馈表迁移（2026-12-25）：migrations/2026-12-25-add-feedback.sql
 --   —— **幂等**（全是 CREATE ... IF NOT EXISTS），可重复执行，不会报错也不会丢数据。
+
+-- ── 账号系统底座（v6.37.0，2026-12-25）─────────────────────────
+CREATE TABLE IF NOT EXISTS users (
+  user_id           TEXT PRIMARY KEY,
+  email             TEXT UNIQUE NOT NULL,
+  phone             TEXT NOT NULL DEFAULT '',
+  nickname          TEXT NOT NULL DEFAULT '',
+  avatar_data       TEXT NOT NULL DEFAULT '',
+  avatar_type       TEXT NOT NULL DEFAULT '',
+  avatar_updated_at INTEGER NOT NULL DEFAULT 0,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  banned            INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS verification_codes (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel    TEXT NOT NULL,
+  target     TEXT NOT NULL,
+  code_hash  TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  attempts   INTEGER NOT NULL DEFAULT 0,
+  consumed   INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  ip         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_vc_channel_target ON verification_codes(channel, target, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_vc_expires ON verification_codes(expires_at);
+
+CREATE TABLE IF NOT EXISTS auth_tokens (
+  token_hash TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL,
+  device_id  TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  revoked    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+  bucket_key   TEXT PRIMARY KEY,
+  count        INTEGER NOT NULL DEFAULT 0,
+  window_start INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);

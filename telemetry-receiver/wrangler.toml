@@ -77,11 +77,22 @@ RETENTION_DAYS = "90"
 #    （Worker 会退回默认口径并在 /healthz 里显示 raw）。
 VERSION_DIMENSION_MODE = "by_device_max"
 
-# 应用内反馈通道（免用户 API Key）的限流：
+# 应用内反馈通道（免用户 API Key）：
 #   FEEDBACK_RATE_LIMIT_PER_MIN  每 isolate 每分钟放行多少条反馈请求（超了返 429 + Retry-After）
-#   FEEDBACK_DEVICE_LIMIT_PER_HOUR 每台设备每小时放行多少条反馈（没带 device_id 的不计入）
+#   FEEDBACK_DEVICE_LIMIT_PER_HOUR 每台设备每小时放行多少条反馈
+#   FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR 缺 device_id 时按来源 IP 的更严桶（内存计数，不落 IP）
+#   FEEDBACK_GATE_PER_DAY 独立日闸门（gate 表 feedback:<day> 行）；默认 100，owner 按需调
+#   FEEDBACK_ENABLED 总开关（默认开；"0"/"false"/"off" 关闭 → 503 feedback_disabled）
+#   FEEDBACK_RETENTION_DAYS 反馈/截图保留天数（默认 90，与隐私承诺一致）
+#   FEEDBACK_RETENTION_DELETE 是否真正执行 cron 删除（默认关闭 = 仅 dry-run 计数；
+#     ⚠️ 真正删除生产反馈 PII 属 owner 决定：确认后再置 "1" 启用）
 FEEDBACK_RATE_LIMIT_PER_MIN = "30"
-FEEDBACK_DEVICE_LIMIT_PER_HOUR = "20"
+FEEDBACK_DEVICE_LIMIT_PER_HOUR = "10"
+FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR = "5"
+FEEDBACK_GATE_PER_DAY = "100"
+FEEDBACK_ENABLED = "true"
+FEEDBACK_RETENTION_DAYS = "90"
+FEEDBACK_RETENTION_DELETE = "0"
 
 [observability]
 enabled = true

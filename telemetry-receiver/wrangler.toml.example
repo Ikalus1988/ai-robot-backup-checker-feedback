@@ -53,6 +53,16 @@ RETENTION_DAYS = "90"
 #    （Worker 会退回默认口径并在 /healthz 里显示 raw）。
 VERSION_DIMENSION_MODE = "by_device_max"
 
+# 应用内反馈通道（限流 / 独立日闸门 / 开关 / 保留期；详见 README）
+FEEDBACK_RATE_LIMIT_PER_MIN = "30"
+FEEDBACK_DEVICE_LIMIT_PER_HOUR = "10"
+FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR = "5"
+FEEDBACK_GATE_PER_DAY = "100"
+FEEDBACK_ENABLED = "true"
+FEEDBACK_RETENTION_DAYS = "90"
+# ⚠️ 真正删除生产反馈 PII 属 owner 决定：默认 "0" 仅 dry-run 计数，确认后再置 "1" 启用
+FEEDBACK_RETENTION_DELETE = "0"
+
 [observability]
 enabled = true
 

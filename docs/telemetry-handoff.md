@@ -1,5 +1,24 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.15 变更（2026-12-27，反馈通道闸门/健康度/CI/保留期清理）**：
+> `POST /api/feedback` 在原有鉴权与限流之上补齐**独立日闸门 + `paused` 检查**：
+> - 鉴权不变：普通用户不带 `X-Ingest-Key` 放行；带**错** key → `401`；带 key 但服务端未配 `INGEST_KEY` → `500`。
+>   新增总开关 `FEEDBACK_ENABLED`（默认开；`0`/`false`/`off` → `503 feedback_disabled`）。
+> - 写库前读 D1 `gate`：`gate.paused=1`（存储闸门）→ **`503 gate_paused`**，不写库；
+>   反馈独立日闸门复用 `gate` 表独立行 `day = "feedback:YYYY-MM-DD"`（与 `/api/send` 的日计数互不挤占，
+>   **不需要新迁移**），超 `FEEDBACK_GATE_PER_DAY`（默认 **100**）→ **`429` `scope:"daily-gate"` + `Retry-After`（到次日 UTC 00:00 秒数）**。
+> - 限流：每 isolate `FEEDBACK_RATE_LIMIT_PER_MIN`（30）；每设备 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（10）；
+>   **缺 `device_id` 不再跳过限流**——按 CF 连接 IP 的内存桶（不落 IP 入库），上限
+>   `FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR`（默认 5）与设备上限取较小值 → **`429` `scope:"no-device"`**。
+> - `/healthz`：`store_mb` 估算纳入 `feedbacks` / `feedback_screenshots`；新增 `feedback_open`、
+>   `feedback_gate_count`、`feedback_gate_limit`、`feedback_gate_paused`、`feedback_retention_days`、
+>   `feedback_cleanup_delete_enabled`；`feedback_enabled` 反映总开关。
+> - cron 保留期清理：`cleanupFeedback` 默认保留 **90 天**（`FEEDBACK_RETENTION_DAYS`），清理超期
+>   `feedbacks` + `feedback_screenshots`（有 R2 时尽力先删对象）；**默认仅 dry-run 计数不删**，
+>   owner 确认阈值与影响后置 `FEEDBACK_RETENTION_DELETE=1` 才真删（`/healthz` 如实暴露开关状态）。
+> - CI：新增 `.github/workflows/telemetry-ci.yml`（PR/push 在 `telemetry-receiver/` 跑
+>   `npm ci --include=dev` → `npm run check` → `npm test`），不改 `release.yml`。
+
 > **v1.14 变更（2026-12-25，应用内反馈直收 + 看板用户明细）**：
 > 新增 `POST /api/feedback` —— **免用户 API Key** 的应用内反馈通道：普通用户不带任何 token 即可提交
 > （带对 `X-Ingest-Key` 同样放行，带**错** key 返 401 便于发现配置错误）；字段校验失败返
