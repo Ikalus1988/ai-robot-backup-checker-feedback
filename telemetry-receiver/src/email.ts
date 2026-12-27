@@ -19,7 +19,10 @@ export class ResendEmailSender implements EmailSender {
   constructor(
     private readonly apiKey: string,
     private readonly from: string = DEFAULT_FROM,
-    private readonly fetcher: typeof fetch = fetch,
+    // Cloudflare Workers 的 fetch 必须带着正确的 this（globalThis）调用；
+    // 直接保存裸 fetch 再以 this.fetcher(...) 调用会触发
+    // "Illegal invocation: function called with incorrect `this` reference"。
+    private readonly fetcher: typeof fetch = (input, init) => globalThis.fetch(input, init),
   ) {}
 
   async sendOtp(to: string, code: string, expiresMinutes: number): Promise<EmailSendResult> {
