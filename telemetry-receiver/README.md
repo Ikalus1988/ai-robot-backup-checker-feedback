@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.17**，含反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.18**，含 `device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -267,6 +267,20 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
   **真正删除生产反馈 PII 属于 owner 决策**：确认保留期阈值与影响后再配置 `FEEDBACK_RETENTION_DELETE = "1"` 启用；
   未启用前 `feedback_retention_days` / `feedback_cleanup_delete_enabled` 会在 `/healthz` 如实暴露。
 
+### 保留期清理（`device_version`：默认只计数、不删除，v1.18）
+
+- **默认行为**：`device_version` 数据永不自动清理。cron 每天只做 dry-run 统计并写日志
+  `[device-version-cleanup] dry-run（未删除）：candidates=… deleted=0 oldest_updated_at=…（保留 N 天）`，
+  绝不执行 `DELETE`。
+- **候选口径**：`updated_at` 早于 `RETENTION_DAYS` 截止时间，**且该设备在截止时间之后没有任何事件**。
+  后者避免删掉仍活跃（只是版本未升级、`updated_at` 很旧）设备的行，防止破坏 `by_device_max`
+  的 `events JOIN device_version` 版本归并语义；设备日后回来时 `resolveStaleExe` 会自动重建行。
+- **真删开关（默认关闭）**：只有 owner 显式配置 `DEVICE_VERSION_RETENTION_DELETE = "1"` 才真正删除，
+  且使用与 dry-run 完全一致的保守候选口径；默认缺省/`"0"` 时只统计不删。生产真删需 owner 另行确认。
+- `/healthz` 以只读字段暴露：`device_version_retention_days`、
+  `device_version_cleanup_candidates`、`device_version_oldest_updated_at`（候选最老 `updated_at`，无候选为 `null`）、
+  `device_version_cleanup_delete_enabled`（默认 `false`）。
+
 ### 迁移
 
 ```bash
@@ -314,6 +328,10 @@ npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migratio
 | `feedback_gate_paused` | 反馈通道是否因存储闸门 `paused=1` 停收 |
 | `feedback_retention_days` | 反馈/截图保留天数（默认 90） |
 | `feedback_cleanup_delete_enabled` | cron 是否真正执行反馈删除（`false` = 仅 dry-run 计数，owner 确认后才置 `1`） |
+| `device_version_retention_days` | `device_version` 保留期口径天数（与 `RETENTION_DAYS` 一致） |
+| `device_version_cleanup_candidates` | 按保留期口径可清理的 `device_version` 条数（只读统计，默认不删） |
+| `device_version_oldest_updated_at` | 可清理候选中最老的 `updated_at`（Unix 秒；无候选为 `null`） |
+| `device_version_cleanup_delete_enabled` | cron 是否真正执行 `device_version` 删除（默认 `false` = 仅 dry-run 计数，owner 确认后才可置 `1`） |
 
 ⚠️ **`store_limit_mb` 字段已移除** —— 它回显的是一个**从来没生效过**的「MB 预算」
 （旧的 `GATE_STORE_MAX_MB` 从未被代码用来判过），留着只会让运维以为有存储预算在把关。
@@ -321,6 +339,8 @@ npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migratio
 
 ⚠️ **D1 不允许 `PRAGMA page_count`**（实测报 `D1_ERROR: not authorized: SQLITE_AUTH`），
 所以线上 `store_mb` 通常是 `estimated`（按内容长度估算，不含索引开销，偏低）。
+`estimated` 口径包含 `events` / `first_seen` / `daily_rollup` / `feedbacks` / `feedback_screenshots`
+以及 **`device_version`**（v1.18 起纳入，`LENGTH(device_id)+LENGTH(max_version)`）。
 
 ### 存储闸门（`GATE_RETENTION_BACKLOG_ROWS`）
 
@@ -456,7 +476,7 @@ npx wrangler dev --local --port 8788 --compatibility-date 2026-07-21 --config wr
 - [ ] zone 级 Bot/WAF 例外配置（若「部署后必做」第 2 条检测到 403）
 - [ ] 内网 GitLab 仓库整体迁移 + 独立 Environment（接收端 CI 已加 `telemetry-ci.yml`）
 - [ ] 反馈保留期**生产真删**需 owner 确认阈值后启用 `FEEDBACK_RETENTION_DELETE=1`（代码默认 dry-run）
-- [ ] `device_version` 表清理规则（只写不读，待 owner 决定是否清 90 天无事件设备）
+- [ ] `device_version` 保留期清理：v1.18 已加 dry-run 只计数（默认绝不删）并纳入 `store_mb` 估算；生产真删待 owner 确认后启用 `DEVICE_VERSION_RETENTION_DELETE=1`
 - [ ] 新配置项 `FEEDBACK_*` 需 owner 在部署配置中确认取值（尤其 `FEEDBACK_GATE_PER_DAY` 与保留期开关）
 
 ## 六个容易踩的点
