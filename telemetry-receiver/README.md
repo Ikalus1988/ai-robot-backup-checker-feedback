@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.18**，含 `device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.19**，含 OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -289,6 +289,25 @@ npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migratio
 
 该迁移**幂等**（全是 `CREATE TABLE/INDEX IF NOT EXISTS`），可重复执行；新库直接跑 `schema.sql` 即可。
 反馈闸门复用现有 `gate` 表（`feedback:<day>` 行），**不需要新迁移**。
+
+## 账号认证 OTP：并发原子限流口径（v1.19）
+
+- **发码限流**：`POST /api/auth/otp/send` 的 60s 冷却、同邮箱日限 5、单 IP 小时限 10、全局日限 90
+  都改为 **D1 单条原子条件写**：
+  - 冷却：`INSERT INTO verification_codes ... SELECT ... WHERE NOT EXISTS (created_at > now-60)`
+    原子插入 `consumed=1` 的预留行，并发同邮箱只有 1 个能成功；发信成功后才置 `consumed=0`，
+    失败/配额不足则删除该行并补偿已占用的 `auth_rate_limits` 桶（仅递减同窗口计数）。
+  - 配额桶：`INSERT ... ON CONFLICT(bucket_key) DO UPDATE ... WHERE window_start <> excluded.window_start OR count < limit`，
+    检查 `meta.changes === 1` 判断是否占用成功；同语句处理跨小时/跨日窗口重置（计数归 1）。
+  - 取舍：D1 不支持交互式事务，跨桶占用按顺序原子执行并在失败时显式补偿；极端中断最多让本次占额残留到窗口结束
+    （有界、绝不超限，占位行不可校验），不改变任何阈值或 OTP 位数/TTL 口径。
+- **校验限流**：单 IP 小时 30 次校验桶同样用原子条件占用；错误尝试用
+  `attempts = attempts + 1` 原子累加，达到 5 次在同一条 `UPDATE` 内同步置 `consumed=1`，
+  不再用旧快照覆盖写；此后第 5/6 次即便输入正确码也返回 `401 TOO_MANY_ATTEMPTS`；
+  正确码消费条件为 `consumed = 0 AND attempts < 5`，并发重放仍只允一次。
+- **回归测试**：`test/auth-concurrency.test.ts` 使用 `node:sqlite` 真实 D1 适配器（`interleave` 模式）
+  + `Promise.all` 制造 await 交错，同时断言 HTTP 响应与 DB 最终状态（`attempts=5/consumed=1`、桶计数、
+  占位行/配额补偿、冷却与窗口重置）。
 
 ## ⚠️ 部署后客户端必须改（否则全部 401）
 

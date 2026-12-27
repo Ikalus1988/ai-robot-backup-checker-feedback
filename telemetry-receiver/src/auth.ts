@@ -193,21 +193,51 @@ async function readRateCount(db: D1Database, bucketKey: string, windowStart: num
   return Number(row.count);
 }
 
-async function bumpRateBucket(
+/**
+ * 原子「检查并占用」限流桶：单条 INSERT ... ON CONFLICT DO UPDATE ... WHERE 条件写。
+ * - 新桶：插入 count=1
+ * - 同窗口且 count < limit：count+1
+ * - 同窗口且 count >= limit：WHERE 为假 → 不更新，meta.changes=0
+ * - 跨窗口（hour/day 滚动）：重置 count=1、window_start=新窗口
+ * D1 不支持交互式事务，原子性由单条 SQL 保证；调用方在后续步骤失败时补偿释放。
+ */
+async function reserveRateBucket(
   db: D1Database,
   bucketKey: string,
   windowStart: number,
   nowSec: number,
-): Promise<number> {
-  await db.prepare(
+  limit: number,
+): Promise<{ ok: boolean; count: number }> {
+  const res = await db.prepare(
     `INSERT INTO auth_rate_limits (bucket_key, count, window_start, updated_at)
      VALUES (?1, 1, ?2, ?3)
      ON CONFLICT(bucket_key) DO UPDATE SET
-       count = CASE WHEN window_start = excluded.window_start THEN count + 1 ELSE 1 END,
+       count = CASE WHEN auth_rate_limits.window_start = excluded.window_start THEN auth_rate_limits.count + 1 ELSE 1 END,
        window_start = excluded.window_start,
-       updated_at = excluded.updated_at`,
+       updated_at = excluded.updated_at
+     WHERE auth_rate_limits.window_start <> excluded.window_start
+        OR auth_rate_limits.count < ?4`,
+  ).bind(bucketKey, windowStart, nowSec, limit).run();
+  if ((res.meta?.changes ?? 0) !== 1) {
+    return { ok: false, count: limit };
+  }
+  const count = await readRateCount(db, bucketKey, windowStart);
+  return { ok: true, count };
+}
+
+/** 补偿释放已成功占用的限流桶（仅当仍是同窗口，避免误减新窗口计数）。 */
+async function releaseRateBucket(
+  db: D1Database,
+  bucketKey: string,
+  windowStart: number,
+  nowSec: number,
+): Promise<void> {
+  await db.prepare(
+    `UPDATE auth_rate_limits
+        SET count = CASE WHEN count > 0 THEN count - 1 ELSE 0 END,
+            updated_at = ?3
+      WHERE bucket_key = ?1 AND window_start = ?2`,
   ).bind(bucketKey, windowStart, nowSec).run();
-  return await readRateCount(db, bucketKey, windowStart);
 }
 
 // ── 健康检查辅助（绝不暴露私钥）────────────────────────────────
@@ -431,34 +461,73 @@ export async function handleOtpSend(req: Request, env: AuthEnv): Promise<Respons
   const { day, windowStart: dayWindow, retryAfter: dayRetryAfter } = utcDayWindow(nowSec);
   const { windowStart: hourWindow, retryAfter: hourRetryAfter } = utcHourWindow(nowSec);
 
-  // 1) 同邮箱 60s 冷却检查
-  const latest = await env.DB.prepare(
-    `SELECT created_at FROM verification_codes
-      WHERE channel = 'email' AND target = ?1
-      ORDER BY id DESC LIMIT 1`,
-  ).bind(email).first<{ created_at: number }>();
-  if (latest) {
-    const elapsed = nowSec - Number(latest.created_at);
-    if (elapsed < OTP_COOLDOWN_SEC) {
-      const retryAfter = Math.max(1, OTP_COOLDOWN_SEC - elapsed);
-      return authJson(
-        req,
-        429,
-        {
-          ok: false,
-          error_code: "COOLDOWN",
-          message: `发送过于频繁，请 ${retryAfter} 秒后重试`,
-          retry_after: retryAfter,
-        },
-        { "retry-after": String(retryAfter) },
-      );
+  // 生成 6 位验证码与 HMAC-SHA256 哈希（先算哈希，冷却占位行需要落 code_hash）
+  const code = generateOtpCode();
+  const codeHash = await hmacSha256Hex(env.OTP_HMAC_SECRET, `email:${email}:${code}`);
+  const expiresAt = nowSec + OTP_EXPIRES_SEC;
+
+  const emailDayKey = `email_day:${day}:${email}`;
+  const ipSendKey = `ip_send_hr:${ip}`;
+  const globalDayKey = `global_email_day:${day}`;
+
+  // 1) 同邮箱 60s 冷却：原子条件插入占位行（consumed=1 表示预留中，发信成功后才置 0）。
+  //    NOT EXISTS 在同一 INSERT ... SELECT 里由 SQLite/D1 串行执行，并发只有一个能插入。
+  const cooldownRes = await env.DB.prepare(
+    `INSERT INTO verification_codes (channel, target, code_hash, expires_at, attempts, consumed, created_at, ip)
+     SELECT 'email', ?1, ?2, ?3, 0, 1, ?4, ?5
+      WHERE NOT EXISTS (
+        SELECT 1 FROM verification_codes
+         WHERE channel = 'email' AND target = ?1 AND created_at > ?6
+      )`,
+  ).bind(email, codeHash, expiresAt, nowSec, ip, nowSec - OTP_COOLDOWN_SEC).run();
+  if ((cooldownRes.meta?.changes ?? 0) !== 1) {
+    const latest = await env.DB.prepare(
+      `SELECT created_at FROM verification_codes
+        WHERE channel = 'email' AND target = ?1
+        ORDER BY id DESC LIMIT 1`,
+    ).bind(email).first<{ created_at: number }>();
+    let retryAfter = OTP_COOLDOWN_SEC;
+    if (latest) {
+      const elapsed = nowSec - Number(latest.created_at);
+      retryAfter = Math.max(1, Math.min(OTP_COOLDOWN_SEC, OTP_COOLDOWN_SEC - elapsed));
     }
+    return authJson(
+      req,
+      429,
+      {
+        ok: false,
+        error_code: "COOLDOWN",
+        message: `发送过于频繁，请 ${retryAfter} 秒后重试`,
+        retry_after: retryAfter,
+      },
+      { "retry-after": String(retryAfter) },
+    );
   }
 
-  // 2) 同邮箱日限 5 条
-  const emailDayKey = `email_day:${day}:${email}`;
-  const emailDayCount = await readRateCount(env.DB, emailDayKey, dayWindow);
-  if (emailDayCount >= OTP_EMAIL_DAILY_LIMIT) {
+  // 后续任一配额失败 / 发信失败都要删除占位行并补偿已占配额，避免永久占额。
+  const deleteReservedCode = async () => {
+    await env.DB.prepare(
+      `DELETE FROM verification_codes
+        WHERE channel = 'email' AND target = ?1 AND code_hash = ?2 AND created_at = ?3 AND consumed = 1`,
+    ).bind(email, codeHash, nowSec).run();
+  };
+  const releasedBuckets: Array<{ key: string; windowStart: number }> = [];
+  const releaseReservedBuckets = async () => {
+    for (const b of releasedBuckets.reverse()) {
+      await releaseRateBucket(env.DB, b.key, b.windowStart, nowSec);
+    }
+  };
+
+  // 2) 同邮箱日限 5 条：原子条件占用
+  const emailDayRes = await reserveRateBucket(
+    env.DB,
+    emailDayKey,
+    dayWindow,
+    nowSec,
+    OTP_EMAIL_DAILY_LIMIT,
+  );
+  if (!emailDayRes.ok) {
+    await deleteReservedCode();
     return authJson(
       req,
       429,
@@ -471,11 +540,19 @@ export async function handleOtpSend(req: Request, env: AuthEnv): Promise<Respons
       { "retry-after": String(dayRetryAfter) },
     );
   }
+  releasedBuckets.push({ key: emailDayKey, windowStart: dayWindow });
 
-  // 3) 单 IP 小时限 10 次发码
-  const ipSendKey = `ip_send_hr:${ip}`;
-  const ipSendCount = await readRateCount(env.DB, ipSendKey, hourWindow);
-  if (ipSendCount >= OTP_IP_HOURLY_SEND_LIMIT) {
+  // 3) 单 IP 小时限 10 次发码：原子条件占用
+  const ipSendRes = await reserveRateBucket(
+    env.DB,
+    ipSendKey,
+    hourWindow,
+    nowSec,
+    OTP_IP_HOURLY_SEND_LIMIT,
+  );
+  if (!ipSendRes.ok) {
+    await releaseReservedBuckets();
+    await deleteReservedCode();
     return authJson(
       req,
       429,
@@ -488,12 +565,21 @@ export async function handleOtpSend(req: Request, env: AuthEnv): Promise<Respons
       { "retry-after": String(hourRetryAfter) },
     );
   }
+  releasedBuckets.push({ key: ipSendKey, windowStart: hourWindow });
 
-  // 4) 全局日配额熔断（90 封/天，防刷爆 Resend 免费 100/天额度）
-  const globalDayKey = `global_email_day:${day}`;
-  const globalDayCount = await readRateCount(env.DB, globalDayKey, dayWindow);
-  if (globalDayCount >= OTP_GLOBAL_DAILY_LIMIT) {
-    console.error(`[auth] 全局邮件日配额熔断触发（${globalDayCount}/${OTP_GLOBAL_DAILY_LIMIT}）`);
+  // 4) 全局日配额熔断（90 封/天，防刷爆 Resend 免费 100/天额度）：原子条件占用
+  const globalDayRes = await reserveRateBucket(
+    env.DB,
+    globalDayKey,
+    dayWindow,
+    nowSec,
+    OTP_GLOBAL_DAILY_LIMIT,
+  );
+  if (!globalDayRes.ok) {
+    const globalDayCount = await readRateCount(env.DB, globalDayKey, dayWindow);
+    console.error(`[auth] 全局邮件日配额熔断触发（${Math.max(globalDayCount, OTP_GLOBAL_DAILY_LIMIT)}/${OTP_GLOBAL_DAILY_LIMIT}）`);
+    await releaseReservedBuckets();
+    await deleteReservedCode();
     return authJson(
       req,
       429,
@@ -506,16 +592,14 @@ export async function handleOtpSend(req: Request, env: AuthEnv): Promise<Respons
       { "retry-after": String(dayRetryAfter) },
     );
   }
+  releasedBuckets.push({ key: globalDayKey, windowStart: dayWindow });
 
-  // 生成 6 位验证码与 HMAC-SHA256 哈希
-  const code = generateOtpCode();
-  const codeHash = await hmacSha256Hex(env.OTP_HMAC_SECRET, `email:${email}:${code}`);
-  const expiresAt = nowSec + OTP_EXPIRES_SEC;
-
-  // 发送邮件（若配置了发送器）
+  // 发送邮件（若配置了发送器）；失败则删除占位行并补偿全部已占配额
   if (sender) {
     const sendRes = await sender.sendOtp(email, code, Math.floor(OTP_EXPIRES_SEC / 60));
     if (!sendRes.ok) {
+      await releaseReservedBuckets();
+      await deleteReservedCode();
       return authJson(req, 500, {
         ok: false,
         error_code: "EMAIL_SEND_FAILED",
@@ -524,15 +608,23 @@ export async function handleOtpSend(req: Request, env: AuthEnv): Promise<Respons
     }
   }
 
-  // 落库验证码哈希并更新限流桶
-  await env.DB.prepare(
-    `INSERT INTO verification_codes (channel, target, code_hash, expires_at, attempts, consumed, created_at, ip)
-     VALUES ('email', ?1, ?2, ?3, 0, 0, ?4, ?5)`,
-  ).bind(email, codeHash, expiresAt, nowSec, ip).run();
+  // 激活预留的验证码行（consumed 1 → 0），使其可被校验消费
+  const activateRes = await env.DB.prepare(
+    `UPDATE verification_codes SET consumed = 0
+      WHERE channel = 'email' AND target = ?1 AND code_hash = ?2 AND created_at = ?3 AND consumed = 1`,
+  ).bind(email, codeHash, nowSec).run();
+  if ((activateRes.meta?.changes ?? 0) !== 1) {
+    console.error("[auth] 验证码预留行激活失败");
+    await releaseReservedBuckets();
+    await deleteReservedCode();
+    return authJson(req, 500, {
+      ok: false,
+      error_code: "EMAIL_SEND_FAILED",
+      message: "验证码发送失败，请稍后重试",
+    });
+  }
 
-  const newEmailDayCount = await bumpRateBucket(env.DB, emailDayKey, dayWindow, nowSec);
-  await bumpRateBucket(env.DB, ipSendKey, hourWindow, nowSec);
-  await bumpRateBucket(env.DB, globalDayKey, dayWindow, nowSec);
+  const newEmailDayCount = emailDayRes.count;
 
   const respBody: Record<string, unknown> = {
     ok: true,
@@ -598,10 +690,16 @@ export async function handleOtpVerify(req: Request, env: AuthEnv): Promise<Respo
   const ip = getClientIp(req);
   const { windowStart: hourWindow, retryAfter: hourRetryAfter } = utcHourWindow(nowSec);
 
-  // 单 IP 小时限 30 次校验
+  // 单 IP 小时限 30 次校验：原子条件占用（校验请求无论验证码对错都计数，不补偿）
   const ipVerifyKey = `ip_verify_hr:${ip}`;
-  const ipVerifyCount = await readRateCount(env.DB, ipVerifyKey, hourWindow);
-  if (ipVerifyCount >= OTP_IP_HOURLY_VERIFY_LIMIT) {
+  const ipVerifyRes = await reserveRateBucket(
+    env.DB,
+    ipVerifyKey,
+    hourWindow,
+    nowSec,
+    OTP_IP_HOURLY_VERIFY_LIMIT,
+  );
+  if (!ipVerifyRes.ok) {
     return authJson(
       req,
       429,
@@ -614,13 +712,12 @@ export async function handleOtpVerify(req: Request, env: AuthEnv): Promise<Respo
       { "retry-after": String(hourRetryAfter) },
     );
   }
-  await bumpRateBucket(env.DB, ipVerifyKey, hourWindow, nowSec);
 
-  // 查找最新未消费验证码
+  // 查找最新验证码（包含已消费/已作废行，用于区分 TOO_MANY_ATTEMPTS 与已使用）
   const vc = await env.DB.prepare(
     `SELECT id, code_hash, expires_at, attempts, consumed
        FROM verification_codes
-      WHERE channel = 'email' AND target = ?1 AND consumed = 0
+      WHERE channel = 'email' AND target = ?1
       ORDER BY id DESC LIMIT 1`,
   ).bind(email).first<{
     id: number;
@@ -639,11 +736,21 @@ export async function handleOtpVerify(req: Request, env: AuthEnv): Promise<Respo
   }
 
   if (Number(vc.attempts) >= OTP_MAX_ATTEMPTS) {
-    await env.DB.prepare(`UPDATE verification_codes SET consumed = 1 WHERE id = ?1`).bind(vc.id).run();
+    if (Number(vc.consumed) !== 1) {
+      await env.DB.prepare(`UPDATE verification_codes SET consumed = 1 WHERE id = ?1 AND consumed = 0`).bind(vc.id).run();
+    }
     return authJson(req, 401, {
       ok: false,
       error_code: "TOO_MANY_ATTEMPTS",
       message: "验证码错误次数过多已失效，请重新获取",
+    });
+  }
+
+  if (Number(vc.consumed) !== 0) {
+    return authJson(req, 401, {
+      ok: false,
+      error_code: "INVALID_CODE",
+      message: "验证码无效或已使用，请重新获取",
     });
   }
 
@@ -657,16 +764,28 @@ export async function handleOtpVerify(req: Request, env: AuthEnv): Promise<Respo
 
   const expectedHash = await hmacSha256Hex(env.OTP_HMAC_SECRET, `email:${email}:${code}`);
   if (!timingSafeEqual(expectedHash, vc.code_hash)) {
-    const nextAttempts = Number(vc.attempts) + 1;
-    const invalidate = nextAttempts >= OTP_MAX_ATTEMPTS ? 1 : 0;
-    await env.DB.prepare(
-      `UPDATE verification_codes SET attempts = ?2, consumed = CASE WHEN ?3 = 1 THEN 1 ELSE consumed END WHERE id = ?1`,
-    ).bind(vc.id, nextAttempts, invalidate).run();
-    if (invalidate === 1) {
+    // 原子累加 attempts；达到上限的同一条 UPDATE 内同步置 consumed=1（不会覆盖旧快照）
+    const upd = await env.DB.prepare(
+      `UPDATE verification_codes
+          SET attempts = attempts + 1,
+              consumed = CASE WHEN attempts + 1 >= ?2 THEN 1 ELSE consumed END
+        WHERE id = ?1 AND consumed = 0 AND attempts < ?2`,
+    ).bind(vc.id, OTP_MAX_ATTEMPTS).run();
+    const row = await env.DB.prepare(
+      `SELECT attempts, consumed FROM verification_codes WHERE id = ?1`,
+    ).bind(vc.id).first<{ attempts: number; consumed: number }>();
+    if (Number(row?.attempts ?? OTP_MAX_ATTEMPTS) >= OTP_MAX_ATTEMPTS) {
       return authJson(req, 401, {
         ok: false,
         error_code: "TOO_MANY_ATTEMPTS",
         message: "验证码错误次数过多已失效，请重新获取",
+      });
+    }
+    if ((upd.meta?.changes ?? 0) !== 1 || Number(row?.consumed ?? 0) !== 0) {
+      return authJson(req, 401, {
+        ok: false,
+        error_code: "INVALID_CODE",
+        message: "验证码无效或已使用，请重新获取",
       });
     }
     return authJson(req, 401, {
@@ -676,11 +795,24 @@ export async function handleOtpVerify(req: Request, env: AuthEnv): Promise<Respo
     });
   }
 
-  // 原子单次消费：防并发重放
+  // 原子单次消费：防并发重放；只有未消费且未达错误上限的码才能消费
   const consumed = await env.DB.prepare(
-    `UPDATE verification_codes SET consumed = 1 WHERE id = ?1 AND consumed = 0`,
-  ).bind(vc.id).run();
+    `UPDATE verification_codes SET consumed = 1 WHERE id = ?1 AND consumed = 0 AND attempts < ?2`,
+  ).bind(vc.id, OTP_MAX_ATTEMPTS).run();
   if ((consumed.meta?.changes ?? 0) !== 1) {
+    const row = await env.DB.prepare(
+      `SELECT attempts, consumed FROM verification_codes WHERE id = ?1`,
+    ).bind(vc.id).first<{ attempts: number; consumed: number }>();
+    if (row && Number(row.attempts) >= OTP_MAX_ATTEMPTS) {
+      if (Number(row.consumed) !== 1) {
+        await env.DB.prepare(`UPDATE verification_codes SET consumed = 1 WHERE id = ?1 AND consumed = 0`).bind(vc.id).run();
+      }
+      return authJson(req, 401, {
+        ok: false,
+        error_code: "TOO_MANY_ATTEMPTS",
+        message: "验证码错误次数过多已失效，请重新获取",
+      });
+    }
     return authJson(req, 401, {
       ok: false,
       error_code: "INVALID_CODE",
