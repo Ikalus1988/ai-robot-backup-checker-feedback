@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.25**，含反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.26**，含验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -489,6 +489,10 @@ npm run db:init:local                  # 只建到本地 miniflare 库（开发�
 wrangler secret put DASHBOARD_TOKEN    # 看板口令
 wrangler secret put INGEST_KEY         # 上报端共享密钥 → 客户端要用它
 
+# 3b) 可选：验证码邮件发信地址（MAIL_FROM / MAIL_REPLY_TO，走 [vars] 不是 secret）
+#     不配 = 保持现状（noreply@misakanet.org、不带 reply_to）。取值与上线顺序见
+#     wrangler.toml.example 的 [vars] 注释：发信子域在 Resend 验证 + SPF/DKIM/DMARC 配好之前不要设。
+
 # 4) 部署（用本地配置，仓库里的 wrangler.toml 是脱敏公开版）
 npx wrangler deploy --config wrangler.local.toml
 
@@ -569,6 +573,10 @@ npx wrangler dev --local --port 8788 --compatibility-date 2026-07-21 --config wr
 - [ ] 反馈保留期**生产真删**需 owner 确认阈值后启用 `FEEDBACK_RETENTION_DELETE=1`（代码默认 dry-run）
 - [ ] `device_version` 保留期清理：v1.18 已加 dry-run 只计数（默认绝不删）并纳入 `store_mb` 估算；生产真删待 owner 确认后启用 `DEVICE_VERSION_RETENTION_DELETE=1`
 - [ ] 新配置项 `FEEDBACK_*` 需 owner 在部署配置中确认取值（尤其 `FEEDBACK_GATE_PER_DAY` 与保留期开关）
+- [ ] **验证码邮件发信地址切换**（owner）：① 在 Resend 验证发信子域（建议 `mail.misakanet.org`）并配好该子域的
+      SPF/DKIM/DMARC → ② 在部署配置 `[vars]` 设 `MAIL_FROM = "机器人程序检查&转换工具 <login@mail.misakanet.org>"`
+      （本地部分须可收信、**不得含 no-reply**）与 `MAIL_REPLY_TO`（如 `support@misakanet.org`）→ ③ 部署。
+      ⚠️ 顺序不能反：from 指向未验证域名时 Resend 拒发，验证码邮件全量失败。代码缺省仍是 no-reply 根域（现状）。
 
 ## 六个容易踩的点
 

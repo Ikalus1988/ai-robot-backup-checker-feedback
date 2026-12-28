@@ -65,6 +65,17 @@ FEEDBACK_RETENTION_DELETE = "0"
 # device_version 保留期 dry-run：默认 "0" 仅统计不删除；生产真删需 owner 明确确认后置 "1"
 DEVICE_VERSION_RETENTION_DELETE = "0"
 
+# ── 验证码邮件发信地址（可选；不配 = 保持现状，默认注释掉）──────────────
+# MAIL_FROM：发件人。缺省 `机器人程序检查&转换工具 <noreply@misakanet.org>`（线上现状）。
+#   目标形态：发信子域（建议 mail.misakanet.org）+ 可收信的本地部分（**不得含 no-reply**），
+#   如 `机器人程序检查&转换工具 <login@mail.misakanet.org>`。最终地址由 owner 定。
+#   ⚠️ 上线顺序（硬约束）：先在 Resend 验证发信子域、配好该子域的 SPF/DKIM/DMARC
+#      → 再取消下面这行注释并部署。from 指向未验证域名时 Resend 会拒发，验证码邮件全量失败。
+# MAIL_FROM = "机器人程序检查&转换工具 <login@mail.misakanet.org>"
+# MAIL_REPLY_TO：回信地址。配置后邮件带 reply_to；不配置则不传该字段（保持现有行为）。
+#   正文是否写「可直接回复本邮件」= 有没有可回信通道：配了 MAIL_REPLY_TO，或 MAIL_FROM 不含 no-reply。
+# MAIL_REPLY_TO = "support@misakanet.org"
+
 [observability]
 enabled = true
 
