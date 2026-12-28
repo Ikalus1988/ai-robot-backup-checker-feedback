@@ -24,6 +24,7 @@ import {
   clampChars,
   timingSafeEqual,
   readBodyLimited,
+  IDENTITY_UKEY_SQL,
 } from "./util.ts";
 import { resolveOptionalBearerUserId } from "./auth.ts";
 
@@ -283,6 +284,12 @@ export function validateFeedback(body: unknown, websiteIds: string[]): {
     notes.push(`客户端带了 ${rawShots.length} 张截图，超过 ${MAX_SHOTS} 张上限，只保留前 ${MAX_SHOTS} 张`);
   }
   for (const shot of rawShots.slice(0, MAX_SHOTS)) {
+    // 单张截图的元素本身可能是 null/字符串/数字/数组等畸形形态；
+    // 画面问题只跳过这一张并留备注，绝不能抛异常把整条反馈变成 503。
+    if (shot === null || typeof shot !== "object" || Array.isArray(shot)) {
+      notes.push("一张截图的格式非法（不是对象），已跳过（反馈正文已保留）");
+      continue;
+    }
     const s = shot as Record<string, unknown>;
     const name = cleanText(s.name, 120);
     const contentType = cleanText(s.content_type, 64);
@@ -397,9 +404,59 @@ async function withScreenshots(env: FeedbackEnv, rows: FeedbackRow[]): Promise<F
   return rows.map((r) => ({ ...r, screenshots: meta.get(r.feedback_id) ?? [] }));
 }
 
+function decodeBase64ToBytes(dataBase64: string): Uint8Array {
+  const bin = atob(dataBase64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+// 已允许的截图类型（png/jpeg/webp）的魔数：用于区分「R2 里已是原始字节」与
+// 历史版本误写入的 base64 ASCII 文本。
+function hasImageMagic(bytes: Uint8Array): boolean {
+  if (bytes.length >= 8 &&
+      bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+      bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return true; // PNG
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return true; // JPEG
+  if (bytes.length >= 12) { // WebP: RIFF....WEBP
+    const ascii = (start: number) =>
+      String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]);
+    if (ascii(0) === "RIFF" && ascii(8) === "WEBP") return true;
+  }
+  return false;
+}
+
+/**
+ * 读取 R2 对象字节。
+ * 现行写入一律是原始二进制字节，直接返回；仅为兼容 v1.20 之前误存成 base64 ASCII
+ * 文本的历史对象做可判别回退：仅当字节不是任何允许图片的魔数、整段是合法 base64 文本、
+ * 且解码结果带允许图片魔数时才解码。其余无法判别的历史坏对象原样返回。
+ */
+function decodeStoredR2Bytes(bytes: Uint8Array): Uint8Array {
+  if (hasImageMagic(bytes)) return bytes;
+  if (bytes.length === 0 || bytes.length % 4 !== 0) return bytes;
+  // 先确认全为 ASCII base64 字符，避免把任意二进制当文本解码
+  let ascii = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    const ok =
+      (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) ||
+      (b >= 0x30 && b <= 0x39) || b === 0x2b || b === 0x2f || b === 0x3d;
+    if (!ok) return bytes;
+    ascii += String.fromCharCode(b);
+  }
+  if (!B64_RE.test(ascii)) return bytes;
+  try {
+    const decoded = decodeBase64ToBytes(ascii);
+    return hasImageMagic(decoded) ? decoded : bytes;
+  } catch {
+    return bytes;
+  }
+}
+
 /**
  * 写截图。**元数据永远落 D1**（看板要靠它列截图、给 sid），二进制按 storage 列决定在哪：
- *   storage='r2' → 对象在 R2（object_key 指向），D1 只留元数据
+ *   storage='r2' → 原始二进制字节存 R2（object_key 指向），D1 只留元数据（data_base64=''）
  *   storage='d1' → base64 直接存在 D1 的 data_base64 里（无 R2 绑定时的默认路径）
  *
  * ⚠️ R2 写失败**不能**让整条反馈失败：那张图跳过，其余照存，失败原因记进备注。
@@ -418,7 +475,10 @@ async function storeScreenshots(env: FeedbackEnv, input: FeedbackInput, createdA
     if (env.FEEDBACK_BUCKET) {
       objectKey = `feedback/${input.feedback_id}/${i + 1}-${shot.name || "shot.png"}`;
       try {
-        await env.FEEDBACK_BUCKET.put(objectKey, shot.data_base64, {
+        // ⚠️ 必须解码为原始字节写入：直接 put(base64 字符串) 会把 ASCII 文本当图片存，
+        //    读取端拿到的就不是图片二进制。
+        const rawBytes = decodeBase64ToBytes(shot.data_base64);
+        await env.FEEDBACK_BUCKET.put(objectKey, rawBytes, {
           httpMetadata: { contentType: shot.content_type },
         });
         storage = "r2";
@@ -449,32 +509,38 @@ async function storeScreenshots(env: FeedbackEnv, input: FeedbackInput, createdA
 }
 
 // ── 反馈通道闸门（独立日闸门 + 全局 paused 检查）────────────────
-interface FeedbackGateState {
-  paused: number;
-  reqCount: number;
-  dropped: number;
-}
-
-async function readFeedbackGateState(env: FeedbackEnv, day: string): Promise<FeedbackGateState> {
+async function readFeedbackGatePaused(env: FeedbackEnv, day: string): Promise<number> {
   // paused 来自遥测的全局存储闸门（gate <day> 行）：清理跟不上写入时，反馈也不能继续写库。
   const main = await env.DB.prepare(
     `SELECT paused FROM gate WHERE day = ?1`,
   ).bind(day).first<{ paused: number }>();
-  // 独立日闸门：gate 表里的 `feedback:<day>` 行（req_count = 已受理反馈请求数）。
-  const fb = await env.DB.prepare(
-    `SELECT req_count, dropped FROM gate WHERE day = ?1`,
-  ).bind(feedbackGateDayKey(day)).first<{ req_count: number; dropped: number }>();
-  return {
-    paused: Number(main?.paused ?? 0),
-    reqCount: Number(fb?.req_count ?? 0),
-    dropped: Number(fb?.dropped ?? 0),
-  };
+  return Number(main?.paused ?? 0);
 }
 
-async function bumpFeedbackGate(env: FeedbackEnv, day: string): Promise<void> {
-  await env.DB.prepare(
+/**
+ * 原子「检查并占用」反馈独立日闸门名额（单条条件 UPSERT）。
+ * - `feedback:<day>` 行不存在：插入 req_count=1（前提 gateLimit >= 1，resolveLimit 已保证）。
+ * - 行存在且 req_count < gateLimit：req_count+1，meta.changes=1 → 占额成功。
+ * - 行存在且 req_count >= gateLimit：WHERE 为假 → 不更新，meta.changes=0 → 当日已满。
+ * 并发请求由 D1/SQLite 串行执行该语句，绝不会让 req_count 超过 gateLimit；
+ * 跨 UTC 日直接落到新的 `feedback:<day>` 行，旧日行保留不串扰（自动重置）。
+ * D1 不支持交互式事务：占额先于读体/写库，后续请求校验失败或 INSERT 失败时用
+ * releaseFeedbackGate 补偿递减（不残留多占额）。
+ */
+async function reserveFeedbackGate(env: FeedbackEnv, day: string, limit: number): Promise<boolean> {
+  const res = await env.DB.prepare(
     `INSERT INTO gate (day, req_count, evt_count, dropped, paused) VALUES (?1,1,0,0,0)
-     ON CONFLICT(day) DO UPDATE SET req_count = req_count + 1`,
+     ON CONFLICT(day) DO UPDATE SET req_count = gate.req_count + 1
+     WHERE gate.req_count < ?2`,
+  ).bind(feedbackGateDayKey(day), limit).run();
+  return (res.meta?.changes ?? 0) === 1;
+}
+
+/** 补偿释放已占用的反馈日闸门名额（同一 day key；跨日不会误减新一天计数）。 */
+async function releaseFeedbackGate(env: FeedbackEnv, day: string): Promise<void> {
+  await env.DB.prepare(
+    `UPDATE gate SET req_count = CASE WHEN req_count > 0 THEN req_count - 1 ELSE 0 END
+      WHERE day = ?1`,
   ).bind(feedbackGateDayKey(day)).run();
 }
 
@@ -523,10 +589,9 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
     });
   }
 
-  // 2.5) 反馈通道闸门：独立日上限 + 全局 paused 检查（放在读体/写库之前）
+  // 2.5) 反馈通道闸门：全局 paused 检查 + **原子占用**独立日名额（放在读体/写库之前）
   const day = new Date().toISOString().slice(0, 10);
-  const gate = await readFeedbackGateState(env, day);
-  if (gate.paused === 1) {
+  if ((await readFeedbackGatePaused(env, day)) === 1) {
     console.warn("[feedback] 存储闸门 paused=1 → 拒收反馈（503）");
     return json(503, {
       ok: false,
@@ -535,9 +600,10 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
     });
   }
   const gateLimit = resolveFeedbackGateLimit(env);
-  if (gate.reqCount >= gateLimit) {
+  const reserved = await reserveFeedbackGate(env, day, gateLimit);
+  if (!reserved) {
     const retryAfter = retryAfterUntilNextUtcDay();
-    console.warn(`[feedback] 日闸门触顶（${gate.reqCount}/${gateLimit}）→ 429，Retry-After=${retryAfter}s`);
+    console.warn(`[feedback] 日闸门触顶（上限 ${gateLimit}/天）→ 429，Retry-After=${retryAfter}s`);
     return new Response(
       JSON.stringify({
         ok: false,
@@ -555,10 +621,20 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
       },
     );
   }
+  // 占额之后任一失败路径（请求体/校验/设备限流/入库失败）都要补偿释放，避免残留多占额。
+  const releaseReservation = async () => {
+    try {
+      await releaseFeedbackGate(env, day);
+    } catch (err) {
+      // 补偿失败只会少受理（占额残留到当日结束，有界、绝不超限），不掩盖原始错误。
+      console.error("[feedback] 释放日闸门占额失败（占额将保留到当日结束）：", err);
+    }
+  };
 
   // 3) 请求体上限（契约 4MB）
   const read = await readBodyLimited(req, MAX_BODY);
   if (!read.ok) {
+    await releaseReservation();
     return json(400, {
       ok: false,
       error: "too_large",
@@ -570,6 +646,7 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   try {
     parsed = JSON.parse(read.text);
   } catch {
+    await releaseReservation();
     return json(400, { ok: false, error: "bad_json", message: "请求体不是合法 JSON。" });
   }
 
@@ -577,6 +654,7 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   const websiteIds = Array.from(new Set([env.WEBSITE_ID, "robot-backup-checker"]));
   const checked = validateFeedback(parsed, websiteIds);
   if (!checked.ok) {
+    await releaseReservation();
     return json(400, { ok: false, error: "invalid", message: checked.error });
   }
   const input = checked.value;
@@ -593,6 +671,7 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   if (input.device_id) {
     const dev = takeDeviceToken(input.device_id, perHour);
     if (!dev.ok) {
+      await releaseReservation();
       return json(429, {
         ok: false,
         error: "rate_limited",
@@ -610,6 +689,7 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
     const ip = (req.headers.get("cf-connecting-ip") ?? "").trim() || "unknown";
     const dev = takeDeviceToken(`nodevice:${ip}`, effectiveLimit);
     if (!dev.ok) {
+      await releaseReservation();
       return json(429, {
         ok: false,
         error: "rate_limited",
@@ -625,35 +705,51 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   const note = input.screenshot_notes.join("；");
   // 先按「计划入库的截图张数」写主表（校验后已知的张数），
   // 真正写完截图后若与实际不符再回填 —— 正常路径一次写入都不用多写。
-  // 可选关联登录态 user_id（Bearer 有效则自动补齐；未登录或无效 token 绝不阻断反馈提交）
-  const resolvedUserId = input.user_id || await resolveOptionalBearerUserId(req, env.DB);
+  // 可选关联登录态 user_id：**只信任有效 Bearer 解析出的 verified user_id**。
+  // 请求体里的 user_id 是客户端自报，不可信：匿名/无效/吊销 token 时一律忽略（存空串），
+  // 有效 Bearer 时也以 token 用户为准（body 里填了别的 user_id 也不采纳）；未登录绝不阻断反馈提交。
+  let resolvedUserId: string;
+  try {
+    resolvedUserId = await resolveOptionalBearerUserId(req, env.DB);
+  } catch (err) {
+    // 入库尚未发生：补偿释放日闸门名额后再抛给顶层统一 503。
+    await releaseReservation();
+    throw err;
+  }
   const plannedShots = input.screenshots.length;
-  const inserted = await env.DB.prepare(
-    `INSERT INTO feedbacks
-       (feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, user_id,
-        app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note,
-        created_at, updated_at)
-     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'open','',?17,?17)
-     ON CONFLICT(feedback_id) DO NOTHING`,
-  ).bind(
-    input.feedback_id,
-    input.device_id,
-    input.kind,
-    input.title,
-    input.description,
-    input.contact,
-    input.reporter,
-    input.user_name,
-    input.user_email,
-    resolvedUserId,
-    input.app_version,
-    input.os_info,
-    input.page,
-    input.last_error,
-    plannedShots,
-    note,
-    now,
-  ).run();
+  let inserted: D1Result;
+  try {
+    inserted = await env.DB.prepare(
+      `INSERT INTO feedbacks
+         (feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, user_id,
+          app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note,
+          created_at, updated_at)
+       VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,'open','',?17,?17)
+       ON CONFLICT(feedback_id) DO NOTHING`,
+    ).bind(
+      input.feedback_id,
+      input.device_id,
+      input.kind,
+      input.title,
+      input.description,
+      input.contact,
+      input.reporter,
+      input.user_name,
+      input.user_email,
+      resolvedUserId,
+      input.app_version,
+      input.os_info,
+      input.page,
+      input.last_error,
+      plannedShots,
+      note,
+      now,
+    ).run();
+  } catch (err) {
+    // 主表 INSERT 失败（未入库）：补偿释放占额，不残留多占。
+    await releaseReservation();
+    throw err;
+  }
 
   const created = (inserted.meta?.changes ?? 0) > 0;
   let screenshotCount = 0;
@@ -685,8 +781,8 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
           .bind(input.feedback_id).first<{ created_at: number }>())?.created_at ?? now,
       );
 
-  // 7) 独立日闸门计数（受理的反馈请求数；放在写入之后，失败不掩盖已入库结果）
-  await bumpFeedbackGate(env, day);
+  // 7) 日闸门名额已在写入前原子占用；受理成功（201 新建 / 200 幂等重提）保留占额，
+  //    口径与旧版一致：每个受理的反馈请求计 1 次（含幂等重放）。
 
   return json(created ? 201 : 200, {
     ok: true,
@@ -814,12 +910,11 @@ export async function handleFeedbackScreenshot(
   if (row.storage === "r2" && env.FEEDBACK_BUCKET) {
     const obj = await env.FEEDBACK_BUCKET.get(row.object_key);
     if (!obj) return json(404, { ok: false, error: "not_found", message: "找不到这张截图。" });
-    bytes = new Uint8Array(await obj.arrayBuffer());
+    // R2 存的是原始字节，直接返回（历史 base64 文本对象见 decodeStoredR2Bytes 的可判别兼容）
+    bytes = decodeStoredR2Bytes(new Uint8Array(await obj.arrayBuffer()));
   } else {
     try {
-      const bin = atob(row.data_base64);
-      bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      bytes = decodeBase64ToBytes(row.data_base64);
     } catch {
       return json(500, { ok: false, error: "decode_failed", message: "截图内容解码失败。" });
     }
@@ -836,9 +931,25 @@ export async function handleFeedbackScreenshot(
 }
 
 // ── CSV 导出 ─────────────────────────────────────────────────
+/**
+ * 中和 CSV 公式注入（OWASP CSV Injection）：
+ * 单元格以 = + - @ 开头（含前导空白/制表/换行/回车之后再跟这些前缀），
+ * 或直接以 \t \r \n 开头时，在单元格内容最前面加单引号 `'`，让表格软件按纯文本处理。
+ * 普通文本（含正常前导空格但非公式前缀）、数字、引号、逗号、换行内容保持原样。
+ */
+function neutralizeCsvFormula(s: string): string {
+  if (s.length === 0) return s;
+  const first = s[0];
+  if (/^[\s]*[=+\-@]/.test(s) || first === "\t" || first === "\r" || first === "\n") {
+    return "'" + s;
+  }
+  return s;
+}
+
 function csvCell(value: unknown): string {
   const s = value === null || value === undefined ? "" : String(value);
-  return `"${s.replace(/"/g, '""')}"`;
+  const safe = neutralizeCsvFormula(s);
+  return `"${safe.replace(/"/g, '""')}"`;
 }
 
 export async function handleFeedbackExport(req: Request, env: FeedbackEnv): Promise<Response> {
@@ -873,33 +984,24 @@ export async function handleFeedbackExport(req: Request, env: FeedbackEnv): Prom
   });
 }
 
-/** 看板「用户一览」用：按邮箱（小写优先）聚合反馈数。 */
-export async function feedbackCountsByEmail(env: FeedbackEnv): Promise<Map<string, number>> {
+/**
+ * 看板「用户一览」用：按统一身份键聚合反馈数（与 dashboard 的 UKEY 同一口径）。
+ * 优先 user_id；缺失时退到小写邮箱、再退到小写姓名。
+ * ⚠️ 一次 GROUP BY 只产出一个键：同一行同时有 name+email 只计 1，
+ *    同名不同邮箱也不会串。
+ */
+export async function feedbackCountsByKey(env: FeedbackEnv): Promise<Map<string, number>> {
   const map = new Map<string, number>();
   try {
     const r = await env.DB.prepare(
-      `SELECT lower(user_email) AS ek, COUNT(*) AS c FROM feedbacks
-        WHERE user_email <> '' GROUP BY lower(user_email)`,
-    ).all<{ ek: string; c: number }>();
-    for (const row of r.results ?? []) map.set(row.ek, Number(row.c));
+      `SELECT ${IDENTITY_UKEY_SQL} AS ukey, COUNT(*) AS c FROM feedbacks
+        WHERE user_id <> '' OR user_email <> '' OR user_name <> ''
+        GROUP BY ukey`,
+    ).all<{ ukey: string; c: number }>();
+    for (const row of r.results ?? []) map.set(row.ukey, Number(row.c));
   } catch (err) {
     // ⚠️ feedbacks 表可能还没迁移（先部署代码后建表的窗口期）——
     //    这时看板不能整个挂掉，退化成「反馈数 0」即可。
-    console.error("[feedback] 反馈数统计失败（表可能尚未创建）：", err instanceof Error ? err.message : err);
-  }
-  return map;
-}
-
-/** 看板「用户一览」用：按姓名（小写）聚合反馈数（没填邮箱的用户靠它关联）。 */
-export async function feedbackCountsByName(env: FeedbackEnv): Promise<Map<string, number>> {
-  const map = new Map<string, number>();
-  try {
-    const r = await env.DB.prepare(
-      `SELECT lower(user_name) AS nk, COUNT(*) AS c FROM feedbacks
-        WHERE user_name <> '' GROUP BY lower(user_name)`,
-    ).all<{ nk: string; c: number }>();
-    for (const row of r.results ?? []) map.set(row.nk, Number(row.c));
-  } catch (err) {
     console.error("[feedback] 反馈数统计失败（表可能尚未创建）：", err instanceof Error ? err.message : err);
   }
   return map;
@@ -919,7 +1021,12 @@ export interface FeedbackCleanupResult {
   cutoff: number;
   feedbacks: number;
   screenshots: number;
+  /** dry-run = 待删 R2 对象数；真删 = 实际删除成功的 R2 对象数 */
   r2_objects: number;
+  /** R2 删除失败数（或列表查询/绑定缺失时的失败计数）；>0 时跳过本次 D1 删除以保留元数据待重试 */
+  r2_failed: number;
+  /** 因 R2 清理失败而未执行 D1 删除（元数据保留待下次重试） */
+  d1_cleanup_skipped: boolean;
 }
 
 /**
@@ -949,60 +1056,97 @@ export async function cleanupFeedback(
     const shots = await env.DB.prepare(
       `SELECT COUNT(*) AS c FROM feedback_screenshots WHERE ${oldScreenshotsWhere}`,
     ).bind(cutoff, cutoff).first<{ c: number }>();
+    // 真实统计待删 R2 对象数（不能恒报 0）
+    const r2 = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM feedback_screenshots
+        WHERE storage = 'r2' AND object_key <> '' AND (${oldScreenshotsWhere})`,
+    ).bind(cutoff, cutoff).first<{ c: number }>();
     return {
       retention_days: retentionDays,
       dry_run: true,
       cutoff,
       feedbacks: Number(fb?.c ?? 0),
       screenshots: Number(shots?.c ?? 0),
-      r2_objects: 0,
+      r2_objects: Number(r2?.c ?? 0),
+      r2_failed: 0,
+      d1_cleanup_skipped: false,
     };
   }
 
-  // R2 里的截图对象：先尽力删除，避免只删 D1 元数据留下孤儿对象。
+  // R2 里的截图对象：先删对象。**任一删除失败（或无法确认对象清单）时不得继续删 D1 元数据**，
+  // 否则留下的 R2 对象会变成无元数据可追踪的孤儿（含用户界面 PII）。安全做法：
+  // 本次整体跳过 D1 删除，保留元数据待下次 cron 重试；R2 delete 对已删对象幂等。
   let r2Objects = 0;
-  if (env.FEEDBACK_BUCKET) {
-    try {
-      const r = await env.DB.prepare(
-        `SELECT id, object_key FROM feedback_screenshots
-          WHERE storage = 'r2' AND object_key <> '' AND (${oldScreenshotsWhere})`,
-      ).bind(cutoff, cutoff).all<{ id: number; object_key: string }>();
-      for (const row of r.results ?? []) {
+  let r2Failed = 0;
+  let d1CleanupSkipped = false;
+  let r2Rows: Array<{ id: number; object_key: string }> = [];
+  try {
+    const r = await env.DB.prepare(
+      `SELECT id, object_key FROM feedback_screenshots
+        WHERE storage = 'r2' AND object_key <> '' AND (${oldScreenshotsWhere})`,
+    ).bind(cutoff, cutoff).all<{ id: number; object_key: string }>();
+    r2Rows = r.results ?? [];
+  } catch (err) {
+    console.error(
+      "[feedback-cleanup] R2 对象列表查询失败（本次跳过 D1 删除，避免留下孤儿对象）：",
+      err instanceof Error ? err.message : err,
+    );
+    r2Failed++;
+    d1CleanupSkipped = true;
+  }
+
+  if (!d1CleanupSkipped && r2Rows.length > 0) {
+    if (!env.FEEDBACK_BUCKET) {
+      // 有 R2 元数据却没绑定 bucket：不能删元数据（对象无法删除也没法确认），保留待重试
+      console.error(
+        `[feedback-cleanup] 存在 ${r2Rows.length} 个待删 R2 截图元数据但未绑定 FEEDBACK_BUCKET（保留 D1 元数据待重试）`,
+      );
+      r2Failed += r2Rows.length;
+      d1CleanupSkipped = true;
+    } else {
+      for (const row of r2Rows) {
         try {
           await env.FEEDBACK_BUCKET.delete(row.object_key);
           r2Objects++;
         } catch (err) {
-          console.error("[feedback-cleanup] R2 删除失败（继续删 D1 行）：", err instanceof Error ? err.message : err);
+          r2Failed++;
+          console.error(
+            `[feedback-cleanup] R2 删除失败 object_key=${row.object_key}（保留 D1 元数据待下次重试）：`,
+            err instanceof Error ? err.message : err,
+          );
         }
       }
-    } catch (err) {
-      console.error("[feedback-cleanup] R2 对象列表查询失败（继续删 D1 行）：", err instanceof Error ? err.message : err);
+      if (r2Failed > 0) d1CleanupSkipped = true;
     }
   }
 
   // 分批删（与 events 清理同口径：一次删太多会撞执行时限/写额度）
   let screenshots = 0;
-  for (let i = 0; i < 40; i++) {
-    const r = await env.DB.prepare(
-      `DELETE FROM feedback_screenshots WHERE id IN (
-         SELECT id FROM feedback_screenshots WHERE ${oldScreenshotsWhere} LIMIT 500
-       )`,
-    ).bind(cutoff, cutoff).run();
-    const changes = Number(r.meta?.changes ?? 0);
-    screenshots += changes;
-    if (changes < 500) break;
+  if (!d1CleanupSkipped) {
+    for (let i = 0; i < 40; i++) {
+      const r = await env.DB.prepare(
+        `DELETE FROM feedback_screenshots WHERE id IN (
+           SELECT id FROM feedback_screenshots WHERE ${oldScreenshotsWhere} LIMIT 500
+         )`,
+      ).bind(cutoff, cutoff).run();
+      const changes = Number(r.meta?.changes ?? 0);
+      screenshots += changes;
+      if (changes < 500) break;
+    }
   }
 
   let feedbacks = 0;
-  for (let i = 0; i < 40; i++) {
-    const r = await env.DB.prepare(
-      `DELETE FROM feedbacks WHERE feedback_id IN (
-         SELECT feedback_id FROM feedbacks WHERE ${oldFeedbacksWhere} LIMIT 500
-       )`,
-    ).bind(cutoff).run();
-    const changes = Number(r.meta?.changes ?? 0);
-    feedbacks += changes;
-    if (changes < 500) break;
+  if (!d1CleanupSkipped) {
+    for (let i = 0; i < 40; i++) {
+      const r = await env.DB.prepare(
+        `DELETE FROM feedbacks WHERE feedback_id IN (
+           SELECT feedback_id FROM feedbacks WHERE ${oldFeedbacksWhere} LIMIT 500
+         )`,
+      ).bind(cutoff).run();
+      const changes = Number(r.meta?.changes ?? 0);
+      feedbacks += changes;
+      if (changes < 500) break;
+    }
   }
 
   return {
@@ -1012,5 +1156,7 @@ export async function cleanupFeedback(
     feedbacks,
     screenshots,
     r2_objects: r2Objects,
+    r2_failed: r2Failed,
+    d1_cleanup_skipped: d1CleanupSkipped,
   };
 }

@@ -1,6 +1,6 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
-> **v1.16 变更（2026-12-27，验证码邮件发信地址可配置 + reply_to）**：
+> **v1.26 变更（2026-12-27，验证码邮件发信地址可配置 + reply_to）**：
 > 按送达性建议调整验证码邮件的发信通道：**代码只提供可配置能力，缺省保持现状，未部署、未改 DNS、未动凭据**。
 > - 新增 `[vars] MAIL_FROM`（可选）：`auth.ts` 构造 `ResendEmailSender` 时传入；不配 = 缺省
 >   `机器人程序检查&转换工具 <noreply@misakanet.org>`（线上现状，逐字不变）。
@@ -13,6 +13,221 @@
 > - ⚠️ **上线顺序（硬约束）**：先在 Resend 验证发信子域并配好该子域的 SPF/DKIM/DMARC → 再设 `MAIL_FROM` → 再部署。
 >   from 指向未验证域名时 Resend 会拒发，**生产验证码邮件全量失败**。因此缺省值不得改成子域地址。
 > - owner 待办：见 `telemetry-receiver/README.md`「还没做完的」与 `telemetry-receiver/wrangler.toml.example` 的 `[vars]` 注释。
+
+> **v1.25 变更（2026-12-27，C7 反馈独立日闸门原子占额 + 失败补偿）**：
+> 旧实现「先两次 SELECT 读 `gate` 计数 → 检查 `req_count >= gateLimit` → 读体/校验/入库 → 写入后才 `bumpFeedbackGate`」
+> 是非原子的读后写：并发请求都读到未触顶计数，可一起穿透 `FEEDBACK_GATE_PER_DAY`。
+> 旧代码复现：`FEEDBACK_GATE_PER_DAY="2"` 时 5 个并发合法 `POST /api/feedback` 全部 `201`、入库 5 条
+> （应为 2 个 201 + 3 个 429）；25 并发在 gate=7 下全部 201 入库 25 条。
+> - **修复（`telemetry-receiver/src/feedback.ts`）**：把日闸门「检查并占用」合并为**单条原子条件写**，
+>   在读取请求体/写入反馈之前用小 `meta.changes === 1` 判定是否占额成功：
+>   `INSERT INTO gate (day, req_count, evt_count, dropped, paused) VALUES (?1,1,0,0,0)
+>    ON CONFLICT(day) DO UPDATE SET req_count = gate.req_count + 1 WHERE gate.req_count < ?2`
+>   （`day = "feedback:<UTC 日>"`，与其他闸门行互不挤占；行存在且已满时 `WHERE` 为假、不更新 → 返回
+>   **429 `scope:"daily-gate"` + `Retry-After`**；新的一天自然落到新的 `feedback:<day>` 行自动重置）。
+>   `gate.paused=1` 仍先判 → **503 `gate_paused`** 且不占额；paused 检查与占额仍是两步（paused 属
+>   既有存储闸门语义，不在本题范围改）。
+> - **失败补偿（D1 无交互式事务的取舍）**：占额之后任一失败路径（请求体超 4MB/非法 JSON/字段校验 400、
+>   单设备/无设备内存限流 429、Bearer 解析或主表 `INSERT INTO feedbacks` 抛错）都执行
+>   `UPDATE gate SET req_count = CASE WHEN req_count > 0 THEN req_count - 1 ELSE 0 END WHERE day = ?1`
+>   补偿释放，不残留多占额；已受理成功（201 新建 / 200 幂等重提）保留占额、不再在写入后二次 bump。
+>   采用「先原子占额 + 显式补偿」而非把 gate 与 feedback 放同一 `batch`：日闸门须在**读体之前**就能
+>   拦截洪峰（与既有顺序一致），且截图可能写 R2，不在 D1 batch 内；极端进程中断最多让本次占额残留到
+>   当日 UTC 结束（有界、绝不超限、不影响次日），补偿步骤自身失败只记日志、不掩盖原始错误。
+> - **口径不变**：`gate.req_count` 继续表示「已受理的反馈请求数」，幂等重提（`feedback_id` 冲突返回 200）
+>   仍计一次受理请求（与原实现一致，已在测试中明确断言）；正常串行 201/200、闸门满 429、`Retry-After`
+>   到次日 UTC 00:00、跨 UTC 日重置、`paused`/总开关/校验/限流优先级、既有字段语义与 `/healthz`
+>   `feedback_gate_*` 观测口径均不变；无需新表/新迁移。
+> - **测试（正 + 负，防假绿）**：新增 `telemetry-receiver/test/feedback-concurrency.test.ts`（已纳入
+>   `npm test`），用 `node:sqlite` 真实 D1 适配器 `interleave` 模式 + `Promise.all` 制造 await 交错，
+>   断言 HTTP 状态与 DB 最终状态：① gate=2 时 5 并发恰 2×201 + 3×429（429 均为 `daily-gate` 且带
+>   `Retry-After`），`feedbacks` 恰 2 条且正是 201 的两条，gate 计数=2，再来一条仍 429；② gate=7 时
+>   25 并发恰 7×201 + 18×429、DB 7 条、计数不超限；③ 顺序 201 → 幂等重提 200（仍计一次受理）→ 第 3 条
+>   429 回归，DB 1 条且截图仍 1 张；④ 跨 UTC 日重置：昨日 `feedback:<day>` 已满不阻塞今日，今日独立
+>   计 2 后第 3 条 429，昨日行保持原值；⑤ 失败补偿：非法 JSON/校验 400、设备限流 429 后 gate 计数
+>   归零/不残留，其他设备仍可用满名额；⑥ 模拟主表 `INSERT` 抛错 → 503、反馈 0 条、占额归零，重试
+>   成功 201 且计 1，超限后再发 429。旧代码在新用例上 5 并发得到 `201,201,201,201,201`（5 条入库）、
+>   25 并发得到 25×201，均红；修复后 `npm run check` 与 `npm test` 全部通过。
+> - 未部署、不改生产数据/配置，不改 OTP/R2/rollup/迁移/CSV 与其它链路。
+
+> **v1.24 变更（2026-12-27，C8 畸形截图元素不再 503 + C9 CSV 导出公式注入中和）**：
+> - **C8 畸形截图元素只跳图不丢正文**：`telemetry-receiver/src/feedback.ts` 的 `validateFeedback`
+>   在逐张校验截图前先判定元素是否为**非 null、非数组的对象**；`screenshots:[null]`、`[1]`、`["str"]`、`[[]]`、
+>   `[{}]` 或字段类型非法（如 `name:123` / `content_type:[]` / `data_base64:{}`）时，只跳过那一张、
+>   把原因写入 `feedbacks.screenshot_note`，反馈正文 `title`/`description` 等 100% 照常入库，
+>   `POST /api/feedback` 返回 `201`（不再抛 TypeError → 503 `server_error`）。
+>   坏图与好图混合时只保存合法截图且仍可通过截图端点按字节读取；单张 750KB、3 张、类型白名单、
+>   4MB 整包上限与正常截图保存行为不变。
+> - **C9 CSV 导出公式注入中和**：`csvCell` 在 CSV 双引号转义前做中和——单元格以 `=` / `+` / `-` / `@`
+>   开头（含前导空白/制表/换行/回车后再跟这些前缀），或直接以 `\t` / `\r` / `\n` 开头时，
+>   在最前面前置单引号 `'`，让 Excel/WPS 按纯文本处理，不再把 `=cmd|' /C calc'!A0` 之类当公式执行。
+>   标题/描述/提交人姓名/邮箱/联系人/应用版本/系统/页面/最近报错/管理员备注/设备 ID 与 `feedback_id`
+>   等**全部导出列**统一走 `csvCell`；普通文本、数字、引号、逗号、换行内容可原样还原，
+>   UTF-8 BOM 与 CRLF 行尾不变，导出列结构与看板展示不变。
+> - **测试（正 + 负，防假绿）**：扩展 `telemetry-receiver/test/feedback.test.ts`（已纳入 `npm test`）。
+>   旧代码复现失败：`screenshots:[null]` 返回 `503` 且正文未入库；危险字段导出为裸
+>   `=cmd|' /C calc'!A0` 等。修复后断言：各类畸形截图元素均 `201` 且查 DB `feedbacks.title/description`
+>   与 `screenshot_cnt=0`、`screenshot_note` 有跳过记录、截图表 0 行；坏图+好图混合时 DB 仅 1 张且
+>   截图端点字节等于原 PNG；CSV 解析断言危险列均以 `'` 中和且去前缀可还原，前导空白/换行/tab/
+>   全角空格后的公式前缀也被中和，普通前导空格文本与正常中文/引号/逗号/换行/数字保持原样，
+>   BOM/CRLF 仍在。`npm run check` 与 `npm test` 全绿。
+> - 未部署、不改生产数据、不改导出列/状态口径/截图限制与其它链路。
+
+> **v1.23 变更（2026-12-27，cron rollup 窗口内覆盖重建：修复 `by_device_max` 升级后旧版本桶幽灵行）**：
+> 旧实现把 rollup 结果逐条 `INSERT ... ON CONFLICT DO UPDATE`，只更新**本次仍产出的** `(day,metric,dim)`，
+> 从不删除窗口内已不再产出的维度键。设备从 6.1.0 升级到 6.2.0 后重跑 cron，同一天 `version` 维度会同时
+> 残留 `6.1.0=1` 与 `6.2.0=1`（历史版本分布虚高、与 `by_device_max` 口径及实时查询长期不一致）；
+> 身份维度（`user_name`/`user_email` 改名、事件删除/清洗）等场景同样会留下无法消失的幽灵行。
+> - **修复（`telemetry-receiver/src/index.ts` `rollupAndCleanup`）**：把 rollup 写入改为**窗口内按 metric/day
+>   覆盖重建**——在同一个 D1 `batch`（事务）里先用一条 `DELETE` 删除重算窗口内本次会重算的 metric 旧行
+>   （固定指标 `dau / new_users / events / err / user_login / user_name / user_email / stale / below_max / version`
+>   + `feature_%`），再执行各聚合 SQL 写入新结果（保留 `ON CONFLICT DO UPDATE` 兜底）。
+>   窗口边界与 rollup 聚合口径一致：`day >= date('now','-8 days')`；**窗口外历史 rollup 原样保留、不删除**。
+>   删除与插入同事务：失败回滚保留旧快照，成功与连续重跑均幂等（同一输入行集合完全一致）。
+>   版本聚合仍按 `raw` / `by_device_max` 两种口径生成（`raw` 仍按事件自带 `app_version` 分桶），
+>   其它 metric 的去重/分组口径、清理顺序（rollup 先于 events/first_seen/身份维度清理）、live 今日查询与
+>   保留期清理语义均不变；未移除任何已有维度键与 API 行为。
+> - **测试（正 + 负，防假绿）**：新增 `test/rollup-rebuild.test.ts`，用 `node:sqlite` 真实 D1 调用两次
+>   `worker.scheduled` 并断言 `daily_rollup` 最终行集合（不只看 SQL 文本）：
+>   ① 旧码复现：设备 6.1.0 昨天有事件 → 首次 cron 只 `6.1.0=1`；`device_version` 改 6.2.0 再跑 cron，
+>   旧实现同时留下 `6.1.0=1` 与 `6.2.0=1`（旧红），修复后仅 `6.2.0=1` 且 SUM=1；
+>   ② 正向：连续重跑结果完全一致（幂等），升级 + `user_name` 变更后旧版本/旧姓名维度消失、
+>   `dau/events/feature_*/user_email` 不回归，更新后再次重跑仍幂等；
+>   ③ 反向：30 天前窗口外旧日期 rollup 行原样保留不被删；`raw` 口径仍按事件 `app_version` 分桶且不采用
+>   `device_version` 最大值。已纳入 `npm test`；`npm run check` + `npm test` 全绿。
+> - 未部署、不改生产数据、不改变 live 今日查询口径与其它链路。
+
+> **v1.22 变更（2026-12-27，`/api/send` 副作用顺序修复：非法 tag / 429 / 204 / paused 不再写 `device_version`）**：
+> 旧实现把 `resolveStaleExe`（每次主键点查 `device_version`，首见/升级时 INSERT/UPDATE）放在 tag 校验、
+> 单设备限流、日闸门/`overBudget`/`paused` 判断之前，导致非法 tag 返回 400 或闸门返回 204 时仍写
+> `device_version`（坏报文与超预算流量产生持久化副作用，削弱 204 降级「账单不增长」前提）。
+> - **新顺序（`telemetry-receiver/src/index.ts` `handleSend`）**：
+>   鉴权 → per-isolate 速率 → 读体/解析 → 全部无副作用校验（website/hostname/name/id/身份/`user_id`/
+>   tag 与 tag 枚举/时间戳/幂等键）→ 单设备内存限流 → 读 `gate` 判 `overBudget`/`paused`
+>   → **确认通过闸门后**才执行 `resolveStaleExe` 读写 `device_version` → 与事件/`first_seen`/闸门计数
+>   同一 batch 落库。
+> - **不变量**：非法 tag（`400 bad_tag` / `bad_tag_value`）零 D1 写；单设备限流 `429` 不写 `device_version`
+>   也不更新已有设备 `max_version`；日闸门满/`paused=1` 返回 `204` 不写 `device_version` / `events`
+>   （仅按既有设计节流累加 `gate.dropped`，不改计数口径）；合法事件首见/升级/降级仍正确
+>   INSERT/UPDATE `device_version`，`version_below_max` 语义与事件幂等键、闸门计数口径不变。
+> - **测试（正 + 负，防假绿）**：新增 `test/send-side-effects.test.ts`（`node:sqlite` 真实 D1 断言 DB 状态，
+>   不只断言状态码；旧实现下 9/10 用例红，修复后全绿）：非法 tag/非法枚举 tag 400 后 `device_version`
+>   与 `events` 均 0 行；日闸门满 204、`paused=1` 204 后 0 行且不更新已有 `max_version`；
+>   单设备 429 不更新已有设备 `max_version`、新设备经 204 后再 429 仍 0 行；合法首见/升级/降级
+>   的 `device_version.max_version` 与 `version_below_max` 正确；并发非法 tag/overBudget 风暴各 20 路
+>   全部 400/204 且零 `device_version` 行。已纳入 `npm test`。
+> - 未部署、不改生产数据、不改变事件幂等键/闸门计数口径与其它链路。
+
+> **v1.21 变更（2026-12-27，旧库迁移链修复：`feedbacks.user_id`、幂等补列、文档顺序与集成测试）**：
+> - **旧库固定升级顺序**（README 与本文统一）：
+>   `migrations/2026-12-25-add-auth-tables.sql` → `migrations/2026-12-25-add-user-identity.sql` →
+>   `migrations/2026-12-25-add-feedback.sql` → `migrations/2026-12-25-add-user-id-columns.sql`。
+>   全部迁移文件均被引用；示例命令统一用绑定名 `--db DB` / `wrangler d1 execute DB`
+>   （禁止写库名 `telemetry-db`，否则 `--config` 被忽略、可能误打生产库）；测试环境显式
+>   `--config wrangler.test.toml`，生产环境 `--config wrangler.local.toml`。
+> - **schema/迁移一致**：`migrations/2026-12-25-add-feedback.sql` 的 `feedbacks` 补上
+>   `user_id TEXT NOT NULL DEFAULT ''`（与 `schema.sql`、`src/feedback.ts` 的 INSERT 一致）；
+>   旧库此前已跑过旧版 add-feedback 时，由第 4 条 `migrations/2026-12-25-add-user-id-columns.sql` 幂等补列。
+> - **幂等补列**：新增迁移助手 `telemetry-receiver/scripts/d1-migrate.mjs`。SQLite 的
+>   `ALTER TABLE ADD COLUMN` 不支持 `IF NOT EXISTS`；助手按固定顺序应用迁移，并在每条 ALTER 前对
+>   对应表查 `pragma_table_info`：列已存在则跳过（不报错、不阻断另一张表，`events` / `feedbacks` 互不影响）。
+> - **迁移链集成测试（正 + 负，防假绿）**：新增 `test/migration-chain.test.ts`：从旧 schema
+>   （无 feedback/user_id/auth 表）起始按固定顺序执行全部迁移后用真实 Worker 验证
+>   `POST /api/feedback` 带合法 Bearer 入库 `user_id`（含截图）、`GET /api/feedbacks` 200、
+>   `/api/auth/otp/send` 配置缺失 500 与成功路径 200 且写入 auth 表；旧库已存在缺 `user_id` 的
+>   `feedbacks` 表也能补列并保留旧数据；重复执行全部迁移不报错；新库仅 `schema.sql` 不迁移仍正常；
+>   漏跑任一迁移时迁移助手/Worker 报出清晰失败（缺 auth 表、`user_name`、`feedbacks`、`user_id`）；
+>   同时断言 README/本文的迁移文件顺序、绑定名 `DB`、测试配置且不再出现用库名 `telemetry-db` 执行迁移；
+>   `test/feedback-migration.test.mjs` 列断言补 `user_id`，`test/auth-migration.test.mjs` 覆盖
+>   逐表跳过/不阻断/重复幂等。均纳入 `npm test`。
+> - 未执行生产 D1 迁移/部署、不改生产数据、不改 auth/feedback 业务行为。
+
+> **v1.20 变更（2026-12-27，反馈 user_id 只认 Bearer + R2 截图原始字节/安全清理）**：
+> - **C3 反馈归属**：`POST /api/feedback` 的 `user_id` **只取有效 Bearer 解析出的 verified user_id**；
+>   请求体里的 `user_id` 属客户端自报，一律不再信任。匿名/无效/吊销/过期/封禁 token 时忽略 body `user_id`
+>   （入库为空串 `''`）；有效 Bearer 且 body 带不同 `user_id` 时以 token 用户为准（不报 400）。
+>   匿名反馈免 key 主流程与正文 100% 保留不变（仍 201）。
+> - **C4 R2 截图写入/读取**：绑定 `FEEDBACK_BUCKET` 时，写入前先把 base64 解码为**原始二进制字节**
+>   （`Uint8Array`）再 `put`，保留 `httpMetadata.contentType`；D1 元数据 `data_base64` 为空串。
+>   读取 `R2 get` 直接返回原始字节（不再把 base64 文本当图片返回）。
+>   对 v1.20 前误存成 base64 ASCII 的历史对象提供**可判别兼容**：仅当对象字节不符合任何允许图片
+>   （png/jpeg/webp）魔数、整段为合法 base64 文本、且解码结果带允许图片魔数时才解码；
+>   其余无法判别的历史坏对象原样返回（兼容边界，不做生产数据迁移）。
+> - **C4 清理语义**：真删路径先删 R2 对象；**任一 R2 delete 失败（或对象清单查询失败、有 R2 元数据但未绑定 bucket）
+>   时整体跳过本次 D1 删除**，保留 `feedbacks` / `feedback_screenshots` 元数据待下次 cron 重试
+>   （R2 delete 对已删对象幂等），不再静默删 D1 留下孤儿对象。清理结果新增可观测字段
+>   `r2_failed`、`d1_cleanup_skipped`，cron 日志一并打印。
+> - **dry-run 统计**：`r2_objects` 真实统计待删 R2 截图元数据行数（不再恒报 0）。
+>   未绑定 R2 且仅有 D1 截图时行为不变。
+> - **测试（正 + 负，防假绿）**：新增 `test/feedback-user-id.test.ts`（匿名 body 带 user_id 入库为空、
+>   有效 Bearer 自动关联、token 与 body 不同以 token 为准、无效/吊销/过期/封禁 token 不关联且仍 201，
+>   全部断言 DB `user_id`）；新增 `test/feedback-r2.test.ts`（内存 R2 mock 注入 `FEEDBACK_BUCKET`：
+>   1×1 PNG base64 → R2 对象字节等于 `Buffer.from(base64,'base64')` 且非 ASCII、GET 逐字节一致 +
+>   content-type、大图/3 张多图、缺对象 404、历史 base64 兼容边界、dry-run 真实 R2 计数、
+>   R2 delete 抛错保留 D1 元数据并可观测/重试成功、未绑定 R2 走 D1 不变）。均纳入 `npm test`。
+> - 未部署、未做生产数据清理/迁移；不改变反馈免 key 主流程、正文校验与既有测试。
+
+> **v1.19 变更（2026-12-27，OTP 验证码/发码限流并发竞态修复：原子条件写 + 补偿）**：
+> 修复 `telemetry-receiver/src/auth.ts` 中「先读计数/旧 attempts 快照 → 再写」的并发竞态；
+> 旧实现下 8 个并发错码只把 `attempts` 写成 1，5 个并发同邮箱 `otp/send` 全部 200 并发出 5 封邮件。
+> - **限流桶原子化**：`auth_rate_limits` 检查并占用合并为单条
+>   `INSERT ... ON CONFLICT(bucket_key) DO UPDATE ... WHERE window_start <> excluded.window_start OR count < ?limit`，
+>   以 `meta.changes === 1` 判定是否占额成功；跨小时/跨日窗口在同一语句内重置为 1。
+> - **发码先预留后发信**：先用单条 `INSERT ... SELECT ... WHERE NOT EXISTS (... created_at > now-60)`
+>   原子插入 `consumed=1` 的冷却占位行（并发只有 1 个能插入），再按顺序原子条件占用
+>   同邮箱日限 5 / 单 IP 小时限 10 / 全局日限 90；任一配额失败或邮件发送失败时，删除占位行并
+>   按原窗口补偿递减已占桶（`UPDATE ... SET count=count-1 WHERE bucket_key=? AND window_start=?`），
+>   发信成功后把占位行 `consumed` 置 0 激活。
+> - **校验尝试原子累加**：错误码用单条
+>   `UPDATE ... SET attempts = attempts + 1, consumed = CASE WHEN attempts + 1 >= 5 THEN 1 ELSE consumed END
+>    WHERE id=? AND consumed=0 AND attempts<5`，不再用旧快照覆盖 `attempts`；第 5 次错误同步作废，
+>   之后即使输入正确码也被拒为 `TOO_MANY_ATTEMPTS`；正确码消费也要求 `consumed=0 AND attempts<5`。
+>   单 IP 小时 30 次校验桶同样改为原子条件占用。
+> - **D1 无交互事务的取舍**：单条 SQL 原子保证并发下各桶绝不超额；跨桶预留与发信失败依赖显式补偿，
+>   极端进程中断可能让某个请求已占的配额/冷却占位行残留到窗口结束（有界，且占位行 `consumed=1` 不可校验），
+>   但不会造成超限或可用验证码泄漏。
+> - **测试（正 + 负，防假绿）**：新增 `test/auth-concurrency.test.ts`，使用 `node:sqlite` 真实 D1 适配器
+>   并以 `Promise.all` + 每语句 `setImmediate` 交错制造并发：8 并发错码（最终 `attempts=5/consumed=1`、
+>   正确码也拒绝）、5 并发同邮箱发码（仅 1 个 200）、95 并发跨 IP 全局 90 上限（恰好 90 成功，失败不泄漏）、
+>   并发 IP 小时/校验桶上限、串行成功/发信失败补偿/冷却、跨小时日窗口重置与邮箱日限边界；均已纳入 `npm test`。
+> - 未改 OTP 位数/TTL、未放松任何限流阈值、未改生产配置/部署/数据；新增测试在旧实现上 5 项并发用例失败，
+>   修复后 `npm test` 61/61 通过。
+
+> **v1.18 变更（2026-12-27，`device_version` 保留期 dry-run + 纳入 `store_mb` 估算）**：
+> `device_version` 默认**永不自动清理**，cron 新增 **dry-run 只计数**：
+> - 候选口径：`updated_at` 早于 `RETENTION_DAYS` 截止时间，**且该设备在截止时间之后没有任何事件**。
+>   加后者是为了避免删掉仍活跃（只是未升级、`updated_at` 很旧）设备的行而破坏 `by_device_max`
+>   的 `events JOIN device_version` 版本归并语义；设备日后回来时 `resolveStaleExe` 会自动重建行。
+> - cron 写日志 `[device-version-cleanup] dry-run（未删除）：candidates=… deleted=0 oldest_updated_at=…`，
+>   默认不执行任何 `DELETE`。真删路径需 owner 显式配置 `DEVICE_VERSION_RETENTION_DELETE=1`
+>   （默认关闭/"0"，且使用与 dry-run 完全一致的保守候选口径）。
+> - `/healthz` 新增只读字段（既有字段不变）：`device_version_retention_days`、
+>   `device_version_cleanup_candidates`、`device_version_oldest_updated_at`、
+>   `device_version_cleanup_delete_enabled`。
+> - `store_mb` 的 `estimated` 估算纳入 `device_version`（`LENGTH(device_id)+LENGTH(max_version)`），
+>   与其它表的内容长度估算口径一致。
+> - 新增 `test/device-version.test.ts` 正反用例：新/旧/边界/近期活跃保护计数、默认 cron 后行数不减少、
+>   显式开关只删安全候选、healthz 新字段与 `store_mb` 包含该表、既有清理与 healthz 字段不回归。
+> - 未部署、不改生产数据。
+
+> **v1.17 变更（2026-12-27，`?token=` 成功路径弃用提示与凭据卫生）**：
+> 看板口令仍优先 `Authorization: Bearer` 头，兼容 `?token=`；鉴权逻辑、Bearer 路径、
+> 401/错误码与响应体一律不变。
+> - 仅 **query 鉴权成功** 的响应（`GET /dashboard?token=` 与走 `withDashboardAuth` 的管理 API）
+>   统一附加响应头 `Warning: 299 - "Query-string dashboard token is deprecated; use Authorization: Bearer header"`
+>   与 `Deprecation: true`，正文与状态码照常。401 等错误路径不加弃用头。
+> - 成功路径按 isolate **60s 时间窗口限频** 打 `console.warn` 提示改用 Bearer 头（窗口内合并计数，
+>   不逐请求刷屏）；**日志与响应头/正文均不回显、不记录口令值**。
+> - 新增 `test/query-token-deprecation.test.ts` 正反用例：Bearer 成功无弃用头、query 成功带弃用头且响应正常、
+>   告警限频、日志/响应不含口令明文、401/错误路径行为不变。未部署、不改生产数据。
+
+> **v1.16 变更（2026-12-27，看板反馈数口径纠正：优先 user_id + 单一 UKEY 聚合）**：
+> 看板身份聚合键 `UKEY` 改为优先稳定 `user_id`（`u:` 前缀），缺失时依次退到小写邮箱（`e:`）/姓名（`n:`）；
+> 身份范围同时纳入 `user_id` 非空的事件。
+> 「反馈数」改为 `feedbacks` 按同一 `UKEY` **一次 `GROUP BY`** 聚合后按键取值，删除原「邮箱 map + 姓名 map 相加」。
+> 修正：① 同一用户同时有姓名+邮箱时被计 2 次；② 同名不同邮箱/不同 `user_id` 互相串计数。
+> 无 `user_id` 的旧行仍按邮箱/姓名兜底关联；三项身份皆空的匿名反馈不计入任何用户。
+> ⚠️ 看板反馈计数会较旧值**变小**（旧值虚高），属口径纠正，非数据丢失。未部署、不改生产数据。
 
 > **v1.15 变更（2026-12-27，反馈通道闸门/健康度/CI/保留期清理）**：
 > `POST /api/feedback` 在原有鉴权与限流之上补齐**独立日闸门 + `paused` 检查**：
@@ -373,11 +588,16 @@ SELECT name, COUNT(*) c FROM events WHERE name LIKE 'feature_%' AND ts >= strfti
 **部署骨架**：
 ```bash
 npm create cloudflare@latest -- telemetry-receiver   # Worker + TypeScript
-wrangler d1 create telemetry-db                      # database_id → wrangler.toml
-wrangler d1 execute telemetry-db --remote --file schema.sql
-# 已有库不要只跑上面的 IF NOT EXISTS；登录身份迁移必须单独执行：
-wrangler d1 execute telemetry-db --remote --file migrations/2026-12-25-add-user-identity.sql
-npx wrangler deploy                                  # → https://telemetry-receiver.<子域>.workers.dev
+wrangler d1 create telemetry-db                      # database_id → wrangler.local.toml（真实库标识不入库）
+npx wrangler d1 execute DB --remote --config wrangler.local.toml --file schema.sql
+# 已有库不要只跑上面的 IF NOT EXISTS；按 README「现有 D1 的迁移与上线顺序」固定顺序执行：
+#   migrations/2026-12-25-add-auth-tables.sql
+#   migrations/2026-12-25-add-user-identity.sql
+#   migrations/2026-12-25-add-feedback.sql
+#   migrations/2026-12-25-add-user-id-columns.sql
+node scripts/d1-migrate.mjs --remote --config wrangler.local.toml --db DB
+# 测试库把 --config 换成 wrangler.test.toml；参数必须是绑定名 DB，不要写库名 telemetry-db。
+npx wrangler deploy --config wrangler.local.toml     # → https://telemetry-receiver.<子域>.workers.dev
 ```
 
 > ⚠️ **本节已被实现取代（2026-10-28）**：接收端**已实现并上线**，

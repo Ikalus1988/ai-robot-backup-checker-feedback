@@ -3,6 +3,12 @@
 -- ⚠️ 这份迁移是**幂等**的：全部 CREATE TABLE / CREATE INDEX 都带 IF NOT EXISTS，
 --    重复执行不会报错、不会丢数据（不像 events 的 ADD COLUMN 那样不支持 IF NOT EXISTS）。
 --
+-- 旧库升级顺序（README「现有 D1 的迁移与上线顺序」）：
+--   add-auth-tables → add-user-identity → add-feedback（本文件）→ add-user-id-columns。
+-- 本文件建出的 feedbacks 已含 user_id；但若旧库此前已经跑过旧版 add-feedback
+-- （CREATE TABLE IF NOT EXISTS 不会给既有表补列），必须继续跑 add-user-id-columns，
+-- 由迁移助手先查 pragma_table_info 再幂等补列。
+--
 -- 部署顺序：先跑本迁移（建表），再部署 Worker —— 反过来也能跑通（看板与 healthz 对
 -- 「表还不存在」已做兜底），但那样这段时间提交上来的反馈会因表缺失而 500，先建表更稳。
 
@@ -17,6 +23,7 @@ CREATE TABLE IF NOT EXISTS feedbacks (
   reporter      TEXT NOT NULL DEFAULT '',       -- 提交人展示串（选填）
   user_name     TEXT NOT NULL DEFAULT '',       -- 已登录时的姓名（选填）
   user_email    TEXT NOT NULL DEFAULT '',       -- 已登录时的邮箱（选填）
+  user_id       TEXT NOT NULL DEFAULT '',       -- 登录态 user_id（只取有效 Bearer 解析结果；未登录为空串）
   app_version   TEXT NOT NULL DEFAULT '',
   os_info       TEXT NOT NULL DEFAULT '',
   page          TEXT NOT NULL DEFAULT '',

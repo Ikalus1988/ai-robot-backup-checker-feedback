@@ -520,3 +520,298 @@ test("cron scheduled 接线：默认 dry-run 保留超期反馈，FEEDBACK_RETEN
   assert.equal(countFeedbacks(), 0, "显式启用后 cron 应清理超期反馈");
   db.close();
 });
+
+// ── C8：畸形截图元素只跳图，不丢正文 ──────────────────────────
+
+test("畸形截图元素（null/字符串/数字/数组/缺字段/字段类型错）返回 201，正文入库并记录备注", async () => {
+  const db = new D1Memory(schema);
+  const badCases: Array<{ label: string; screenshots: unknown[] }> = [
+    { label: "null", screenshots: [null] },
+    { label: "string", screenshots: ["not-an-object"] },
+    { label: "number", screenshots: [1] },
+    { label: "array", screenshots: [[]] },
+    { label: "missing-fields", screenshots: [{}] },
+    { label: "wrong-field-types", screenshots: [{ name: 123, content_type: [], data_base64: {} }] },
+  ];
+  for (let i = 0; i < badCases.length; i++) {
+    const id = `badshot-${i}`;
+    const title = `坏图正文保留-${i}`;
+    const description = `坏图不应丢正文-${i}`;
+    const res = await post(db, feedbackBody({
+      feedback_id: id,
+      title,
+      description,
+      screenshots: badCases[i].screenshots,
+    }));
+    assert.equal(res.status, 201, `${badCases[i].label} 应返回 201（而不是 503）`);
+    const json = await res.json() as Record<string, unknown>;
+    assert.equal(json.ok, true);
+    assert.equal(json.screenshot_count, 0);
+
+    const row = db.db.prepare("SELECT * FROM feedbacks WHERE feedback_id=?").get(id) as Record<string, unknown> | undefined;
+    assert.ok(row, `${badCases[i].label}：反馈正文必须入库`);
+    assert.equal(row.title, title);
+    assert.equal(row.description, description);
+    assert.equal(Number(row.screenshot_cnt), 0);
+    assert.match(String(row.screenshot_note), /跳过/, `${badCases[i].label}：应记录跳过原因`);
+    const shots = db.db.prepare("SELECT COUNT(*) AS c FROM feedback_screenshots WHERE feedback_id=?").get(id) as { c: number };
+    assert.equal(Number(shots.c), 0);
+  }
+  db.close();
+});
+
+test("坏图与好图混合：只保存合法截图，正文与合法图都保留且可读取", async () => {
+  const db = new D1Memory(schema);
+  const good = { name: "good.png", content_type: "image/png", data_base64: PNG_1PX };
+  const res = await post(db, feedbackBody({
+    feedback_id: "mixed-shot-1",
+    title: "混合截图正文",
+    description: "坏图跳过，好图保留。",
+    screenshots: [null, good, "bad-element", { name: 7, content_type: "image/png", data_base64: PNG_1PX }],
+  }));
+  assert.equal(res.status, 201);
+  const json = await res.json() as Record<string, unknown>;
+  assert.equal(json.ok, true);
+  assert.equal(json.screenshot_count, 1);
+
+  const row = db.db.prepare("SELECT * FROM feedbacks WHERE feedback_id=?").get("mixed-shot-1") as Record<string, unknown>;
+  assert.equal(row.title, "混合截图正文");
+  assert.equal(row.description, "坏图跳过，好图保留。");
+  assert.equal(Number(row.screenshot_cnt), 1);
+  assert.match(String(row.screenshot_note), /跳过/);
+  const shots = db.db.prepare("SELECT id, name FROM feedback_screenshots WHERE feedback_id=?").all("mixed-shot-1") as Array<{ id: number; name: string }>;
+  assert.equal(shots.length, 1);
+  assert.equal(shots[0].name, "good.png");
+
+  const shotRes = await worker.fetch(
+    new Request(`https://telemetry.example/api/feedbacks/mixed-shot-1/screenshots/${shots[0].id}`, {
+      headers: { authorization: "Bearer dash-secret" },
+    }),
+    makeEnv(db),
+    ctx,
+  );
+  assert.equal(shotRes.status, 200);
+  const shotBytes = new Uint8Array(await shotRes.arrayBuffer());
+  assert.equal(Buffer.from(shotBytes).toString("base64"), PNG_1PX);
+  db.close();
+});
+
+// ── C9：CSV 导出公式注入中和 ──────────────────────────────────
+
+function parseCsv(csv: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+  for (let i = 0; i < csv.length; i++) {
+    const ch = csv[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (csv[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\r" && csv[i + 1] === "\n") {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+      i++;
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell !== "" || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
+}
+
+async function exportCsv(db: D1Memory) {
+  const res = await worker.fetch(
+    new Request("https://telemetry.example/api/export/feedbacks", {
+      headers: { authorization: "Bearer dash-secret" },
+    }),
+    makeEnv(db),
+    ctx,
+  );
+  assert.equal(res.status, 200);
+  const bytes = new Uint8Array(await res.clone().arrayBuffer());
+  assert.deepEqual(Array.from(bytes.slice(0, 3)), [0xef, 0xbb, 0xbf], "CSV 仍必须带 UTF-8 BOM");
+  const text = await res.text();
+  assert.ok(text.endsWith("\r\n"), "CSV 仍使用 CRLF 行尾");
+  return { text, rows: parseCsv(text) };
+}
+
+test("CSV 导出中和公式注入前缀，覆盖标题/描述/姓名/邮箱/联系人/报错/管理员备注等全部字段", async () => {
+  const db = new D1Memory(schema);
+  const dangerousId = "csv-danger-1";
+  const dangerous = {
+    title: "=cmd|' /C calc'!A0",
+    description: "+1+1\n第二行,含逗号与 \"引号\"",
+    user_name: "-2+3+cmd|' /C calc'!A0",
+    user_email: "@SUM(A1:A2)",
+    contact: "@cmd|' /C calc'!A0",
+    page: "=1+1",
+    last_error: '=HYPERLINK("http://evil.example","点我")',
+    device_id: "=2+2",
+    app_version: "+3+3",
+    os_info: "-4+4",
+  };
+  const created = await post(db, feedbackBody({
+    feedback_id: dangerousId,
+    ...dangerous,
+    screenshots: [],
+  }));
+  assert.equal(created.status, 201);
+
+  const note = "=4+4 @SUM(A1:A2)";
+  const patchRes = await worker.fetch(
+    new Request(`https://telemetry.example/api/feedbacks/${dangerousId}`, {
+      method: "PATCH",
+      headers: { authorization: "Bearer dash-secret", "content-type": "application/json" },
+      body: JSON.stringify({ admin_note: note }),
+    }),
+    makeEnv(db),
+    ctx,
+  );
+  assert.equal(patchRes.status, 200);
+
+  const normal = {
+    title: "批量转换时崩溃：正常标题",
+    description: '第一行,含"引号"\n第二行普通文本',
+    user_name: "张伟",
+    user_email: "zhangwei@example.com",
+    contact: "zhangwei@example.com",
+    page: "批量转换",
+    last_error: "thread panicked at 'index out of bounds'",
+    device_id: "22222222-2222-4222-8222-222222222222",
+    app_version: "6.36.0",
+    os_info: "Windows 11 家庭中文版",
+  };
+  const normalRes = await post(db, feedbackBody({
+    feedback_id: "csv-normal-1",
+    ...normal,
+    screenshots: [],
+  }));
+  assert.equal(normalRes.status, 201);
+
+  const { rows } = await exportCsv(db);
+  const header = rows[0];
+  assert.equal(header[0], "反馈ID");
+  assert.equal(header[3], "标题");
+  assert.equal(header[13], "描述");
+  assert.equal(header[14], "最近报错");
+  assert.equal(header[15], "管理员备注");
+
+  const byId = new Map(rows.slice(1).map((r) => [r[0], r]));
+  const dr = byId.get(dangerousId);
+  assert.ok(dr, "应导出危险字段反馈行");
+  assert.deepEqual(dr, [
+    dangerousId,
+    "bug",
+    "open",
+    "'" + dangerous.title,
+    "'" + dangerous.user_name,
+    "'" + dangerous.user_email,
+    "'" + dangerous.contact,
+    "'" + dangerous.app_version,
+    "'" + dangerous.os_info,
+    "'" + dangerous.page,
+    "0",
+    dr[11],
+    dr[12],
+    "'" + dangerous.description,
+    "'" + dangerous.last_error,
+    "'" + note,
+    "'" + dangerous.device_id,
+  ]);
+  for (const cell of dr) {
+    assert.equal(/^[=+\-@\t\r\n]/.test(cell), false, `导出单元格不应以裸公式/控制前缀开头：${JSON.stringify(cell)}`);
+  }
+  assert.equal(dr[3].slice(1), dangerous.title);
+  assert.equal(dr[13].slice(1), dangerous.description);
+  assert.equal(dr[15].slice(1), note);
+  assert.match(dr[11], /^\d{4}-\d{2}-\d{2}T/);
+
+  const nr = byId.get("csv-normal-1");
+  assert.ok(nr, "应导出正常文本反馈行");
+  assert.equal(nr[3], normal.title);
+  assert.equal(nr[4], normal.user_name);
+  assert.equal(nr[5], normal.user_email);
+  assert.equal(nr[6], normal.contact);
+  assert.equal(nr[7], normal.app_version);
+  assert.equal(nr[8], normal.os_info);
+  assert.equal(nr[9], normal.page);
+  assert.equal(nr[10], "0");
+  assert.equal(nr[13], normal.description);
+  assert.equal(nr[14], normal.last_error);
+  assert.equal(nr[15], "");
+  assert.equal(nr[16], normal.device_id);
+  db.close();
+});
+
+test("CSV 导出中和前导空白/换行/tab 后的公式向量，普通前导空格文本保持原样", async () => {
+  const db = new D1Memory(schema);
+  const ts = Math.floor(Date.now() / 1000);
+  const leading = {
+    title: "  =1+1",
+    description: "\t+2+2",
+    user_name: "\r\n-3+3",
+    user_email: "\n@SUM(1,2)",
+    contact: "\u3000=4+4",
+    last_error: " 普通前导空格保留",
+  };
+  db.db.prepare(
+    `INSERT INTO feedbacks (feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, user_id, app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note, created_at, updated_at)
+     VALUES (?1,?2,'bug',?3,?4,?5,'',?6,?7,'','6.36.0','Windows','页',?8,0,'','open','=5+5',?9,?9)`,
+  ).run(
+    "csv-leading-1",
+    "-9+9",
+    leading.title,
+    leading.description,
+    leading.contact,
+    leading.user_name,
+    leading.user_email,
+    leading.last_error,
+    ts,
+  );
+  db.db.prepare(
+    `INSERT INTO feedbacks (feedback_id, device_id, kind, title, description, contact, reporter, user_name, user_email, user_id, app_version, os_info, page, last_error, screenshot_cnt, screenshot_note, status, admin_note, created_at, updated_at)
+     VALUES (?1,'d','bug','正常标题','正常描述','','','正常姓名','a@example.com','','1.0','os','p','',1,'','open','',?2,?2)`,
+  ).run("-2+3", ts);
+
+  const { rows } = await exportCsv(db);
+  const row = rows.find((r) => r[0] === "csv-leading-1");
+  assert.ok(row, "应导出前导空白测试行");
+  assert.equal(row[3], "'" + leading.title);
+  assert.equal(row[4], "'" + leading.user_name);
+  assert.equal(row[5], "'" + leading.user_email);
+  assert.equal(row[6], "'" + leading.contact);
+  assert.equal(row[13], "'" + leading.description);
+  assert.equal(row[14], leading.last_error, "普通前导空格文本不应被改写");
+  assert.equal(row[15], "'=5+5");
+  assert.equal(row[16], "'-9+9");
+  assert.equal(row[3].slice(1), leading.title);
+  assert.equal(row[4].slice(1), leading.user_name);
+  assert.equal(row[5].slice(1), leading.user_email);
+  assert.equal(row[6].slice(1), leading.contact);
+  assert.equal(row[13].slice(1), leading.description);
+
+  const negIdRow = rows.find((r) => r[3] === "正常标题");
+  assert.ok(negIdRow, "应导出特征为正常标题的行");
+  assert.equal(negIdRow[0], "'-2+3", "以 - 开头的 feedback_id 也要中和");
+  assert.equal(negIdRow[10], "1", "普通数字单元格不应被改写");
+  db.close();
+});

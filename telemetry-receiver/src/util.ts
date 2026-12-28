@@ -18,6 +18,16 @@ export function escapeHtml(s: string): string {
 }
 
 /**
+ * 看板身份聚合键（事件与反馈共用同一口径）：
+ * 优先稳定 user_id；旧数据没有 user_id 时退到小写邮箱，再退到小写姓名。
+ * ⚠️ 同一行同时有姓名+邮箱只能落进一个键（不再两表相加），同名不同邮箱也不会串。
+ */
+export const IDENTITY_UKEY_SQL =
+  "CASE WHEN user_id <> '' THEN 'u:' || user_id " +
+  "WHEN user_email <> '' THEN 'e:' || lower(user_email) " +
+  "ELSE 'n:' || lower(user_name) END";
+
+/**
  * 语义化版本比较（只比数字段，忽略 -beta 之类后缀）。
  * ⚠️ 不能按字符串比：'6.9.0' > '6.26.0'（字符串比会判反）。
  */
