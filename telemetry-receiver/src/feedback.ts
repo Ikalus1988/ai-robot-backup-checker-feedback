@@ -201,6 +201,10 @@ function cleanText(value: unknown, max: number): { ok: true; value: string } | {
 }
 
 const FEEDBACK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+// 与遥测 events.device_id 一致的合法 UUID 形态（v1–v8、大小写不敏感）。
+// 只有合法 UUID 才允许作为 per-device 限流桶键；非法/缺失回退到来源 IP 桶。
+const FEEDBACK_DEVICE_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export interface FeedbackInput {
@@ -661,17 +665,22 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
   }
   const input = checked.value;
 
-  // 5) 单设备 / 无设备限流
-  //    ⚠️ 缺 device_id 绝不能整段跳过限流：改走更严的来源桶（按 CF 连接 IP，
-  //    仅 isolate 内存计数、不落库，遵守「不落 IP 入库」红线），且上限取
-  //    FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR 与设备上限的较小值。
+  // 5) 单设备 / 来源 IP 限流
+  //    - 合法 UUID device_id → 沿用既有 per-device 桶（限额/行为/错误响应不变）；
+  //      UUID 大小写不敏感，桶键按小写归一，避免大小写轮换绕过。
+  //    - 非法/缺失 device_id → 回退到更严的来源 IP 桶（按 CF cf-connecting-ip，
+  //      仅 isolate 内存计数、不落库，遵守「不落 IP 入库」红线），上限取
+  //      FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR 与设备上限的较小值；轮换任意非法 device_id
+  //      仍共享同一 IP 桶，不能绕过。
+  //    - 既无合法 UUID，又缺 cf-connecting-ip → 直接拒绝（不再落入共享 "unknown" 桶），
+  //      并释放已占用的日闸门名额；不写库。
   const perHour = resolveLimit(
     env.FEEDBACK_DEVICE_LIMIT_PER_HOUR,
     "FEEDBACK_DEVICE_LIMIT_PER_HOUR",
     DEFAULT_FEEDBACK_DEVICE_PER_HOUR,
   );
-  if (input.device_id) {
-    const dev = takeDeviceToken(input.device_id, perHour);
+  if (FEEDBACK_DEVICE_ID_RE.test(input.device_id)) {
+    const dev = takeDeviceToken(`device:${input.device_id.toLowerCase()}`, perHour);
     if (!dev.ok) {
       await releaseReservation();
       return json(429, {
@@ -682,20 +691,28 @@ export async function handleFeedbackPost(req: Request, env: FeedbackEnv): Promis
       });
     }
   } else {
+    const ip = (req.headers.get("cf-connecting-ip") ?? "").trim();
+    if (!ip) {
+      await releaseReservation();
+      return json(400, {
+        ok: false,
+        error: "missing_rate_limit_key",
+        message: "缺少合法 device_id 且未提供来源地址（cf-connecting-ip），无法进行限流保护，请求被拒绝。",
+      });
+    }
     const noDeviceLimit = resolveLimit(
       env.FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR,
       "FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR",
       DEFAULT_NO_DEVICE_LIMIT_PER_HOUR,
     );
     const effectiveLimit = Math.min(noDeviceLimit, perHour);
-    const ip = (req.headers.get("cf-connecting-ip") ?? "").trim() || "unknown";
     const dev = takeDeviceToken(`nodevice:${ip}`, effectiveLimit);
     if (!dev.ok) {
       await releaseReservation();
       return json(429, {
         ok: false,
         error: "rate_limited",
-        message: "提交反馈过于频繁（未携带设备标识的来源桶），请稍后再试。",
+        message: "提交反馈过于频繁（未携带合法设备标识的来源桶），请稍后再试。",
         retry_after: dev.retryAfterSec,
         scope: "no-device",
       });
