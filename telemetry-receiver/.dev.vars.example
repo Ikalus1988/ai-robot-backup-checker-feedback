@@ -13,3 +13,28 @@ INGEST_KEY=
 # 看板口令：GET /dashboard 时用 `Authorization: Bearer <这个值>`（兼容 ?token=）。
 # 只给运维看，不要复用 INGEST_KEY —— 两个用途必须分开。
 DASHBOARD_TOKEN=
+
+
+# ── 账号认证 / 验证码（v6.37.0）────────────────────────────────────────
+# 以下 4 项用于 /api/auth/* 与 /api/me*；本地开发填在 .dev.vars，线上分别用
+# `wrangler secret put <NAME>`（DEV_OTP_ECHO 仅本地，禁止配置到生产）。
+
+# OTP_HMAC_SECRET：验证码 HMAC-SHA256 哈希密钥（任意高熵随机串，至少 32 字节随机性）。
+# 未配置时 /api/auth/otp/send 返回 500 EMAIL_NOT_CONFIGURED（消息：服务端认证密钥未配置）；
+# /api/auth/otp/verify 返回 500 INVALID_INPUT（服务端认证配置未就绪）。
+OTP_HMAC_SECRET=
+
+# LEASE_SIGNING_KEY：离线许可签名用的 ECDSA P-256 私钥，格式为**单行 JSON JWK**
+# （kty="EC"、crv="P-256"、含 x/y/d 三个 base64url 字段，例如 WebCrypto 导出的私钥 JWK）。
+# 属于最高敏感凭据，绝不入库/不进日志；未配置或解析失败时 /healthz auth_enabled=false、
+# lease_pubkey=null，/api/auth/otp/verify、/api/auth/refresh 等会返回 500。
+# 示例形态（占位符，不要照抄）：{"kty":"EC","crv":"P-256","x":"<b64url>","y":"<b64url>","d":"<b64url>"}
+LEASE_SIGNING_KEY=
+
+# RESEND_API_KEY：Resend 邮件 API key（邮箱验证码发信）。
+# 未配置且未开 DEV_OTP_ECHO=1 时 /api/auth/otp/send 返回 500 EMAIL_NOT_CONFIGURED。
+RESEND_API_KEY=
+
+# DEV_OTP_ECHO：仅限本地单测/联调（值 "1" 时响应回显 dev_otp，不真正发信）。
+# ⚠️ 生产严禁配置（也不要放进 wrangler.toml / wrangler.local.toml 的 [vars]）；本地默认 0/留空关闭。
+DEV_OTP_ECHO=0

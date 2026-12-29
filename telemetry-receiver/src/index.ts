@@ -259,6 +259,14 @@ function resolveBacklogLimit(env: Env): { limit: number; source: "config" | "leg
   return { limit: DEFAULT_BACKLOG_ROWS, source: "default" };
 }
 
+function decodePathSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function withSecurityHeaders(res: Response, pathname: string): Response {
   const headers = new Headers(res.headers);
   let changed = false;
@@ -305,14 +313,25 @@ async function handleRequest(req: Request, env: Env, ctx: ExecutionContext): Pro
       // /api/feedbacks/:feedback_id/screenshots/:sid
       const shot = /^\/api\/feedbacks\/([^/]+)\/screenshots\/([^/]+)$/.exec(url.pathname);
       if (req.method === "GET" && shot) {
-        return await withDashboardAuth(req, url, env, () =>
-          handleFeedbackScreenshot(env, decodeURIComponent(shot[1]), decodeURIComponent(shot[2])));
+        return await withDashboardAuth(req, url, env, async () => {
+          const feedbackId = decodePathSegment(shot[1]);
+          const sid = decodePathSegment(shot[2]);
+          if (feedbackId === null || sid === null) {
+            return json(400, { ok: false, error: "bad_path", message: "路径包含非法 URL 编码。" });
+          }
+          return await handleFeedbackScreenshot(env, feedbackId, sid);
+        });
       }
       // /api/feedbacks/:feedback_id
       const one = /^\/api\/feedbacks\/([^/]+)$/.exec(url.pathname);
       if (req.method === "PATCH" && one) {
-        return await withDashboardAuth(req, url, env, () =>
-          handleFeedbackPatch(req, env, decodeURIComponent(one[1])));
+        return await withDashboardAuth(req, url, env, async () => {
+          const feedbackId = decodePathSegment(one[1]);
+          if (feedbackId === null) {
+            return json(400, { ok: false, error: "bad_path", message: "路径包含非法 URL 编码。" });
+          }
+          return await handleFeedbackPatch(req, env, feedbackId);
+        });
       }
       if (req.method === "GET" && url.pathname === "/dashboard") return await handleDashboard(req, url, env);
       if (req.method === "GET" && url.pathname === "/healthz") return await handleHealth(env);
