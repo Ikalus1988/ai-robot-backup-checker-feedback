@@ -1,5 +1,33 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.28 变更（2026-12-29，C13 看板负载/统计正确性 + C14.7 `/healthz` 字段表补漏）**：
+> - **看板身份查询加 90 天时间窗**：`src/dashboard.ts` 新增常量 `IDENTITY_WINDOW_DAYS = 90`
+>   （与 `events` 保留期一致），`loadIdentity` 的 4 条身份聚合查询（combos/devices/versions/features）
+>   全部追加 `ts >= ?1`（绑定 `now - 90 天`），可走既有 `idx_events_ts` 索引做有界扫描，
+>   不再对全历史 `events` 分组聚合；90 天以前的身份事件不计入看板用户一览/关联设备/版本/功能 Top。
+> - **身份多变体显式选样**：同一 `UKEY` 多组姓名/邮箱时，身份展示字段改为按**组内事件数最多**的一组选取，
+>   事件数相同取最近活跃（`last_ts` 更大）的一组；累计 `events` 与 `firstTs/lastTs` 仍为各组之和/最小最大。
+>   修复旧实现「只保留查询首行、仅空字段补充」与注释不符的问题。
+> - **反馈统计卡改用服务端全量统计 + 分页**：`GET /api/feedbacks` 在原有 `total` 外返回
+>   `limit`/`offset` 与 `stats.by_status`/`stats.by_kind`（对当前 `status`/`kind` 过滤条件下的全量
+>   `GROUP BY status,kind` 一次统计；`total` 为全量条数，不是当前页条数）。
+>   看板反馈页签请求 `limit=200&offset=…`，统计卡「总数」用 `data.total`、状态/类型卡用 `data.stats`，
+>   新增「上一页/下一页」按钮；>200 条时总数正确且可翻到第 201 条及以后。
+> - **C14.7 README `/healthz` 字段表补漏**：补齐 `ok`/`day`/`effective_req`/`effective_evt`/
+>   `identity_retention_days`/`identity_fields`/`auth_enabled`/`lease_pubkey`/`device_limit_per_hour`/
+>   `device_limit_scope`/`version_dimension_mode` 等实现字段，并明确 `auth_enabled` 只看
+>   `OTP_HMAC_SECRET` 与 `LEASE_SIGNING_KEY`（不反映 `RESEND_API_KEY` 等发信配置缺失）；不改任何行为。
+> - **测试（正 + 负，防假绿）**：新增 `test/dashboard-c13.test.ts`（已纳入 `npm test`）：
+>   ① 记录 `loadIdentity` 的 4 条身份查询 SQL，断言全部含 `ts >= ?` 时间窗且绑定值≈90 天前，
+>   旧事件不进入看板、新事件进入；
+>   ② 同 `UKEY` 多变体（事件数不同、事件数相同比最近活跃）选样正确且累计事件/首末活跃不回归；
+>   ③ 构造 205 条反馈，断言 `/api/feedbacks` 返回 `total=205`、`stats` 与 DB 全量分组一致、
+>   `limit=200&offset=200` 能拿到第 201 条及以后且总数仍 205，并断言看板 HTML 使用
+>   `data.total`/`data.stats`/`offset`/上下页按钮；
+>   ④ README `/healthz` 字段表包含全部实现字段且 `auth_enabled` 口径写明。
+>   旧代码上 SQL 时间窗、多变体选样、服务端 stats/分页 UI、README 字段断言均会失败（人工负控）。
+> - 未部署、不改生产数据/凭据/隐私政策；`/healthz` 行为不变（只补文档）。
+>
 > **v1.27 变更（2026-12-29，C11 `/healthz` 热路径降载 + `store_mb` 补全 + PRAGMA 告警去重）**：
 > 公开 `/healthz` 之前每次请求都会执行 `readStoreSize` 全表 `SUM(LENGTH(...))`、超期 `backlog` 统计、
 > `feedbacks` 聚合、`countDeviceVersionCleanupCandidates` 的 `NOT IN (SELECT ... events)` 重查询，

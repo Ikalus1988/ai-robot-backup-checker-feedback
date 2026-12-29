@@ -25,6 +25,11 @@ const TEST_DEVICE_EXCLUDE = "device_id NOT LIKE '0000%'";
 const IDENTITY_WHERE = `(user_id <> '' OR user_name <> '' OR user_email <> '') AND ${TEST_DEVICE_EXCLUDE}`;
 /** 用户聚合键：优先 user_id；缺失时退到邮箱小写、再退到姓名小写（与反馈统计同一口径）。 */
 const UKEY = IDENTITY_UKEY_SQL;
+/**
+ * 看板「用户身份与使用明细」只统计最近 90 天的 events（与 events 保留期一致）。
+ * 查询统一带 `ts >= ?1`，可走 `idx_events_ts` 索引做有界扫描，避免全历史分组聚合。
+ */
+export const IDENTITY_WINDOW_DAYS = 90;
 
 export interface IdentityUserRow {
   key: string;
@@ -58,29 +63,30 @@ export async function loadIdentity(
   env: DashboardEnv,
   feedbackCountsByKey: Map<string, number>,
 ): Promise<{ users: IdentityUserRow[]; recent: RecentEventRow[] }> {
+  const windowStart = Math.floor(Date.now() / 1000) - IDENTITY_WINDOW_DAYS * 86400;
   const combos = await env.DB.prepare(
     `SELECT ${UKEY} AS ukey, user_name, user_email, COUNT(*) AS events,
             MIN(ts) AS first_ts, MAX(ts) AS last_ts
-       FROM events WHERE ${IDENTITY_WHERE}
+       FROM events WHERE ${IDENTITY_WHERE} AND ts >= ?1
       GROUP BY ukey, user_name, user_email`,
-  ).all<ComboRow>();
+  ).bind(windowStart).all<ComboRow>();
 
   const devices = await env.DB.prepare(
     `SELECT ${UKEY} AS ukey, COUNT(DISTINCT device_id) AS devices
-       FROM events WHERE ${IDENTITY_WHERE} GROUP BY ukey`,
-  ).all<{ ukey: string; devices: number }>();
+       FROM events WHERE ${IDENTITY_WHERE} AND ts >= ?1 GROUP BY ukey`,
+  ).bind(windowStart).all<{ ukey: string; devices: number }>();
 
   const versions = await env.DB.prepare(
     `SELECT ${UKEY} AS ukey, app_version, COUNT(*) AS c
-       FROM events WHERE ${IDENTITY_WHERE} AND app_version <> ''
+       FROM events WHERE ${IDENTITY_WHERE} AND ts >= ?1 AND app_version <> ''
       GROUP BY ukey, app_version`,
-  ).all<{ ukey: string; app_version: string; c: number }>();
+  ).bind(windowStart).all<{ ukey: string; app_version: string; c: number }>();
 
   const features = await env.DB.prepare(
     `SELECT ${UKEY} AS ukey, name, COUNT(*) AS c
-       FROM events WHERE ${IDENTITY_WHERE} AND name LIKE 'feature_%'
+       FROM events WHERE ${IDENTITY_WHERE} AND ts >= ?1 AND name LIKE 'feature_%'
       GROUP BY ukey, name`,
-  ).all<{ ukey: string; name: string; c: number }>();
+  ).bind(windowStart).all<{ ukey: string; name: string; c: number }>();
 
   const recent = await env.DB.prepare(
     `SELECT ts, name, tag, app_version, device_id, user_name, user_email, stale_exe, version_below_max
@@ -88,10 +94,14 @@ export async function loadIdentity(
       ORDER BY ts DESC, id DESC LIMIT 100`,
   ).all<RecentEventRow>();
 
-  // 同一 ukey 可能有多组（姓名或邮箱中途变过）：取事件最多的一组当「这个人」，
+  // 同一 ukey 可能有多组（姓名或邮箱中途变过）：
+  // 身份展示显式取「事件数最多」的一组；事件数相同取最近活跃（last_ts 更大）的一组。
   // 事件数/首末活跃时间则是所有组的合计。
+  const samplePick = new Map<string, { events: number; lastTs: number }>();
   const users = new Map<string, IdentityUserRow>();
   for (const row of combos.results ?? []) {
+    const rowEvents = Number(row.events ?? 0);
+    const rowLastTs = Number(row.last_ts ?? 0);
     const cur = users.get(row.ukey);
     if (!cur) {
       users.set(row.ukey, {
@@ -101,19 +111,23 @@ export async function loadIdentity(
         devices: 0,
         maxVersion: "",
         firstTs: Number(row.first_ts ?? 0),
-        lastTs: Number(row.last_ts ?? 0),
-        events: Number(row.events ?? 0),
+        lastTs: rowLastTs,
+        events: rowEvents,
         topFeatures: [],
         feedbacks: 0,
       });
+      samplePick.set(row.ukey, { events: rowEvents, lastTs: rowLastTs });
       continue;
     }
-    cur.events += Number(row.events ?? 0);
+    cur.events += rowEvents;
     cur.firstTs = Math.min(cur.firstTs, Number(row.first_ts ?? 0));
-    cur.lastTs = Math.max(cur.lastTs, Number(row.last_ts ?? 0));
-    // 身份展示取「样本更多」的那一组（多数情况下就是最新登录信息）
-    if (Number(row.events ?? 0) > 0 && row.user_name && !cur.name) cur.name = row.user_name;
-    if (row.user_email && !cur.email) cur.email = row.user_email;
+    cur.lastTs = Math.max(cur.lastTs, rowLastTs);
+    const picked = samplePick.get(row.ukey) ?? { events: 0, lastTs: 0 };
+    if (rowEvents > picked.events || (rowEvents === picked.events && rowLastTs > picked.lastTs)) {
+      cur.name = row.user_name;
+      cur.email = row.user_email;
+      samplePick.set(row.ukey, { events: rowEvents, lastTs: rowLastTs });
+    }
   }
 
   for (const row of devices.results ?? []) {
@@ -324,6 +338,8 @@ pre.desc{white-space:pre-wrap;word-break:break-word;background:rgba(127,127,127,
         </select>
       </label>
       <button class="act" id="fbReload">刷新</button>
+      <button class="act" id="fbPrev">上一页</button>
+      <button class="act" id="fbNext">下一页</button>
       <button class="act" id="fbExport">导出 CSV</button>
       <span class="note" id="fbStatusText"></span>
     </div>
@@ -401,7 +417,7 @@ pre.desc{white-space:pre-wrap;word-break:break-word;background:rgba(127,127,127,
   el("tokenSave").addEventListener("click", function () {
     setToken(el("tokenInput").value.trim());
     updateHint();
-    loadFeedback();
+    loadFeedback(true);
   });
   el("tokenClear").addEventListener("click", function () {
     el("tokenInput").value = "";
@@ -424,10 +440,14 @@ pre.desc{white-space:pre-wrap;word-break:break-word;background:rgba(127,127,127,
 
   // ── 反馈页签 ─────────────────────────────────────────────
   var current = null;
+  var fbOffset = 0;
+  var fbTotal = 0;
+  var FB_PAGE_SIZE = 200;
 
-  function loadFeedback() {
+  function loadFeedback(resetOffset) {
+    if (resetOffset) fbOffset = 0;
     var st = el("fbStatus").value, kd = el("fbKind").value;
-    var q = "/api/feedbacks?limit=200";
+    var q = "/api/feedbacks?limit=" + FB_PAGE_SIZE + "&offset=" + fbOffset;
     if (st) q += "&status=" + encodeURIComponent(st);
     if (kd) q += "&kind=" + encodeURIComponent(kd);
     el("fbStatusText").textContent = "加载中…";
@@ -436,26 +456,47 @@ pre.desc{white-space:pre-wrap;word-break:break-word;background:rgba(127,127,127,
       return r.json();
     }).then(function (data) {
       if (!data) return;
-      el("fbStatusText").textContent = "共 " + data.total + " 条（当前页 " + data.items.length + " 条）";
-      renderStats(data.items);
+      fbTotal = Number(data.total || 0);
+      if (fbOffset > 0 && (fbTotal === 0 || fbOffset >= fbTotal)) {
+        fbOffset = fbTotal === 0 ? 0 : Math.floor((fbTotal - 1) / FB_PAGE_SIZE) * FB_PAGE_SIZE;
+        return loadFeedback();
+      }
+      var from = data.items.length ? fbOffset + 1 : 0;
+      var to = fbOffset + data.items.length;
+      el("fbStatusText").textContent = "共 " + data.total + " 条（当前显示 " + from + "-" + to + " 条）";
+      renderStats(data);
       renderRows(data.items);
+      updatePager();
     }).catch(function (e) {
       el("fbStatusText").textContent = "读取失败：" + e;
     });
   }
 
-  function renderStats(items) {
+  function updatePager() {
+    var prev = el("fbPrev"), next = el("fbNext");
+    if (prev) prev.disabled = fbOffset <= 0;
+    if (next) next.disabled = fbOffset + FB_PAGE_SIZE >= fbTotal;
+  }
+
+  function renderStats(data) {
     var box = el("fbStats");
     box.innerHTML = "";
     var counts = { open: 0, in_progress: 0, resolved: 0 };
     var kinds = { bug: 0, suggestion: 0, question: 0 };
-    items.forEach(function (it) {
-      if (counts[it.status] !== undefined) counts[it.status]++;
-      if (kinds[it.kind] !== undefined) kinds[it.kind]++;
-    });
+    var stats = data.stats || {};
+    if (stats.by_status) {
+      counts.open = Number(stats.by_status.open || 0);
+      counts.in_progress = Number(stats.by_status.in_progress || 0);
+      counts.resolved = Number(stats.by_status.resolved || 0);
+    }
+    if (stats.by_kind) {
+      kinds.bug = Number(stats.by_kind.bug || 0);
+      kinds.suggestion = Number(stats.by_kind.suggestion || 0);
+      kinds.question = Number(stats.by_kind.question || 0);
+    }
     var cards = [
       ["待处理", counts.open], ["处理中", counts.in_progress], ["已解决", counts.resolved],
-      ["总数", items.length],
+      ["总数", Number(data.total || 0)],
       ["缺陷", kinds.bug], ["建议", kinds.suggestion], ["其它", kinds.question]
     ];
     cards.forEach(function (c) {
@@ -656,9 +697,19 @@ pre.desc{white-space:pre-wrap;word-break:break-word;background:rgba(127,127,127,
     }
   }
 
-  el("fbReload").addEventListener("click", loadFeedback);
-  el("fbStatus").addEventListener("change", loadFeedback);
-  el("fbKind").addEventListener("change", loadFeedback);
+  el("fbReload").addEventListener("click", function () { loadFeedback(); });
+  el("fbStatus").addEventListener("change", function () { loadFeedback(true); });
+  el("fbKind").addEventListener("change", function () { loadFeedback(true); });
+  el("fbPrev").addEventListener("click", function () {
+    if (fbOffset <= 0) return;
+    fbOffset = Math.max(0, fbOffset - FB_PAGE_SIZE);
+    loadFeedback();
+  });
+  el("fbNext").addEventListener("click", function () {
+    if (fbOffset + FB_PAGE_SIZE >= fbTotal) return;
+    fbOffset += FB_PAGE_SIZE;
+    loadFeedback();
+  });
   el("fbExport").addEventListener("click", function () {
     api("/api/export/feedbacks").then(function (r) {
       if (!r.ok) { alert("导出失败（HTTP " + r.status + "）"); return; }

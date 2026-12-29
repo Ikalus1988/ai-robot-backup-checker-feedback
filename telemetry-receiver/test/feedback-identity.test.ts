@@ -36,10 +36,12 @@ function addEvent(
   identity: { userId: string; name: string; email: string },
   deviceId = DEVICE_A,
 ): void {
+  // 看板身份明细只统计最近 90 天 events，测试事件必须落在时间窗内。
+  const ts = Math.floor(Date.now() / 1000) - 60;
   db.db.prepare(
     `INSERT INTO events (event_id, device_id, name, app_version, os, ts, recv_ts, user_id, user_name, user_email)
-     VALUES (?1,?2,'user_login','6.37.0','windows',1766685000,1766685000,?3,?4,?5)`,
-  ).run(eventId, deviceId, identity.userId, identity.name, identity.email);
+     VALUES (?1,?2,'user_login','6.37.0','windows',?3,?3,?4,?5,?6)`,
+  ).run(eventId, deviceId, ts, identity.userId, identity.name, identity.email);
 }
 
 function addFeedback(

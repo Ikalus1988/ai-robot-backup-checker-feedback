@@ -814,10 +814,21 @@ export async function handleFeedbackList(req: Request, url: URL, env: FeedbackEn
   }
   const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
-  const totalRow = await env.DB.prepare(
-    `SELECT COUNT(*) AS c FROM feedbacks ${clause}`,
-  ).bind(...binds).first<{ c: number }>();
-  const total = Number(totalRow?.c ?? 0);
+  // 一次分组查询同时得到 total 与按状态/类型的分组计数（在当前 status/kind 过滤条件内），
+  // 供看板统计卡使用，不再只看当前页 200 条。
+  const grouped = await env.DB.prepare(
+    `SELECT status, kind, COUNT(*) AS c FROM feedbacks ${clause}
+      GROUP BY status, kind`,
+  ).bind(...binds).all<{ status: string; kind: string; c: number }>();
+  const byStatus: Record<string, number> = { open: 0, in_progress: 0, resolved: 0 };
+  const byKind: Record<string, number> = { bug: 0, suggestion: 0, question: 0 };
+  let total = 0;
+  for (const row of grouped.results ?? []) {
+    const c = Number(row.c ?? 0);
+    total += c;
+    if (Object.prototype.hasOwnProperty.call(byStatus, row.status)) byStatus[row.status] += c;
+    if (Object.prototype.hasOwnProperty.call(byKind, row.kind)) byKind[row.kind] += c;
+  }
 
   binds.push(limit, offset);
   const rows = await env.DB.prepare(
@@ -826,7 +837,14 @@ export async function handleFeedbackList(req: Request, url: URL, env: FeedbackEn
   ).bind(...binds).all<FeedbackRow>();
 
   const items = await withScreenshots(env, rows.results ?? []);
-  return json(200, { ok: true, total, items });
+  return json(200, {
+    ok: true,
+    total,
+    limit,
+    offset,
+    stats: { by_status: byStatus, by_kind: byKind },
+    items,
+  });
 }
 
 export async function handleFeedbackPatch(
