@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.27**，含 `/healthz` 改为只读 cron 健康缓存、`store_mb` 估算补全 users/账号/闸门等表、PRAGMA 不可用按 isolate 只探测并告警一次、验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.28**，含看板身份查询 90 天时间窗与多样本选样、反馈列表服务端分组统计与分页、`/healthz` 字段表补漏、`/healthz` 改为只读 cron 健康缓存、`store_mb` 估算补全 users/账号/闸门等表、PRAGMA 不可用按 isolate 只探测并告警一次、验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -86,6 +86,7 @@ GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置 + cron 缓
 - 身份写入 `events.user_name/user_email`，不经过 ASCII `tag`；看板新增 `user_login`、`user_name`、`user_email` 指标。
 - 明文身份随 `events` 保留 90 天；`daily_rollup` 中的 `user_name/user_email` 聚合行也由 cron 按同周期清理。`user_login` 只是计数，可随普通聚合长期保留。
 - 看板身份聚合键 `UKEY` **优先稳定 `user_id`**（`u:` 前缀），缺失时依次退到小写邮箱（`e:`）/小写姓名（`n:`）；「反馈数」在 `feedbacks` 按同一 `UKEY` 一次 `GROUP BY` 聚合，不再把邮箱与姓名两表相加（同 name+email 只计 1，同名不同邮箱/不同 user_id 不串；无 `user_id` 旧行仍按邮箱/姓名兜底）。
+- 看板「用户身份与使用明细」只统计**最近 90 天**的 `events`（常量 `IDENTITY_WINDOW_DAYS = 90`，与 events 保留期一致）；身份相关的 4 条聚合查询统一带 `ts >= ?1` 时间窗，可走 `idx_events_ts` 索引做有界扫描，避免全历史分组聚合。同一 `UKEY` 存在多组姓名/邮箱变体时，身份展示显式取**事件数最多**的一组，事件数相同取最近活跃（`last_ts` 更大）的一组；累计事件数与首末活跃时间仍为所有组之和。
 
 ### 现有 D1 的迁移与上线顺序
 
@@ -269,7 +270,7 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 
 | 端点 | 说明 |
 |---|---|
-| `GET /api/feedbacks?status=&kind=&limit=&offset=` | `{ok:true,total,items:[…]}`（items 含 `screenshots[]` 元数据） |
+| `GET /api/feedbacks?status=&kind=&limit=&offset=` | `{ok:true,total,limit,offset,stats:{by_status,by_kind},items:[…]}`；`limit` 最大 200，`offset` 用于分页；`total` 与 `stats` 为当前过滤条件下的全量统计（不是当前页），看板统计卡用服务端 `total`/`stats` 并支持上一页/下一页翻页（可查看第 201 条及以后） |
 | `PATCH /api/feedbacks/:feedback_id` | 更新 `status`（仅 `open`/`in_progress`/`resolved`）与 `admin_note` → `{ok:true,item}` |
 | `GET /api/feedbacks/:feedback_id/screenshots/:sid` | 图片二进制（`Content-Type` 正确、`Cache-Control: private`） |
 | `GET /api/export/feedbacks` | CSV（**UTF-8 BOM**，Excel 不乱码；含提交人、标题、描述、状态、版本、页面、时间） |
@@ -403,14 +404,23 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 
 | 字段 | 含义 |
 |---|---|
+| `ok` | 健康检查成功时为 `true`（降级仍返回 200 + `true`，用 `health_cache_stale` 区分缓存状态） |
+| `day` | 当前 UTC 自然日 `YYYY-MM-DD`（本次 `gate` 计数查询所用日期） |
 | `req_count` / `evt_count` | 今日已受理的请求数 / 事件数（**D1 全局精确**，跨 isolate 一致） |
+| `effective_req` / `effective_evt` | 健康检查对外展示的有效计数（当前与 `req_count` / `evt_count` 相同） |
 | `dropped` | 今日因闸门丢弃数（已落库部分；未落库的见 `pending_dropped`） |
 | `paused` | 存储闸门：清理跟不上写入时置 1 |
 | `over_budget` | 今日是否已触顶（`true` 时后续请求一律 204） |
 | `pending_dropped` | 本 isolate 尚未落库的丢弃数（节流窗口内） |
 | `req_limit` / `evt_limit` | 每日闸门阈值（配置缺失/非法 → 该端点直接 500，见下） |
 | `retention_days` | 明细保留天数 |
-| `rate_limit_per_min` / `rate_limit_scope` | 限流阈值与作用域（`per-isolate`） |
+| `identity_retention_days` | 登录身份字段保留天数（当前与 `RETENTION_DAYS` 相同，90 天） |
+| `identity_fields` | 接收端保存的身份字段列表：`["user_name","user_email"]` |
+| `auth_enabled` | 账号/离线许可认证是否配置可用：**只看 `OTP_HMAC_SECRET` 与 `LEASE_SIGNING_KEY` 是否都已配置且 `LEASE_SIGNING_KEY` 可解析为 P-256 JWK**；不反映 `RESEND_API_KEY` / `MAIL_FROM` / `MAIL_REPLY_TO` 缺失（邮件发信配置不足时 `auth_enabled` 仍可能为 `true`，但 OTP 发码会按既有错误码失败） |
+| `lease_pubkey` | 离线许可验签公钥（P-256 SEC1 base64url，65 字节）；`auth_enabled=false` 或密钥解析失败时为 `null`，绝不暴露私钥 |
+| `rate_limit_per_min` / `rate_limit_scope` | 每 isolate 速率限流阈值与作用域（`per-isolate`） |
+| `device_limit_per_hour` / `device_limit_scope` | 每设备每小时上报限流阈值与作用域（`per-isolate` 内存计数） |
+| `version_dimension_mode` | 版本维度口径：`raw`（按事件自带版本）或 `by_device_max`（每设备归到最新已知版本） |
 | `backlog_limit_rows` / `backlog_limit_source` | 存储闸门阈值（行数）及其来源（`config`/`legacy`/`default`） |
 | `backlog_rows` | 当前**超期未清**的行数（存储闸门的真实判据；读 cron 缓存的健康快照） |
 | `store_mb` / `store_mb_source` | 库占用（MB）与来源（`page_count`/`estimated`/`unavailable`；读 cron 缓存的健康快照） |
