@@ -837,7 +837,7 @@ export async function handleFeedbackList(req: Request, url: URL, env: FeedbackEn
   ).bind(...binds).all<FeedbackRow>();
 
   const items = await withScreenshots(env, rows.results ?? []);
-  return json(200, {
+  const res = json(200, {
     ok: true,
     total,
     limit,
@@ -845,6 +845,8 @@ export async function handleFeedbackList(req: Request, url: URL, env: FeedbackEn
     stats: { by_status: byStatus, by_kind: byKind },
     items,
   });
+  res.headers.set("cache-control", "private, no-store");
+  return res;
 }
 
 export async function handleFeedbackPatch(

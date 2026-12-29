@@ -259,8 +259,29 @@ function resolveBacklogLimit(env: Env): { limit: number; source: "config" | "leg
   return { limit: DEFAULT_BACKLOG_ROWS, source: "default" };
 }
 
-export default {
-  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+function withSecurityHeaders(res: Response, pathname: string): Response {
+  const headers = new Headers(res.headers);
+  let changed = false;
+  if (!headers.has("x-content-type-options")) {
+    headers.set("X-Content-Type-Options", "nosniff");
+    changed = true;
+  }
+  if (
+    (pathname === "/dashboard" || pathname === "/api/feedbacks") &&
+    headers.get("cache-control") !== "private, no-store"
+  ) {
+    headers.set("Cache-Control", "private, no-store");
+    changed = true;
+  }
+  if (!changed) return res;
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
+
+async function handleRequest(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     try {
       if (req.method === "OPTIONS" && url.pathname.startsWith("/api/")) return handleCorsPreflight(req);
@@ -313,6 +334,12 @@ export default {
       console.error("[error] 未捕获异常：", err);
       return json(503, { error: "server_error" });
     }
+}
+
+export default {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const pathname = new URL(req.url).pathname;
+    return withSecurityHeaders(await handleRequest(req, env, ctx), pathname);
   },
 
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
@@ -543,6 +570,8 @@ interface TokenBucket { tokens: number; last: number }
  * 局限（已知）：**顺序依赖** —— 若旧副本先跑，它的事件在写入时还不知道有更高版本，
  *              会留 stale_exe=0；等高版本出现后再回填（回填语句见 schema.sql 注释）。
  */
+const STALE_RESOLVE_MAX_ATTEMPTS = 8;
+
 async function resolveStaleExe(
   env: Env,
   deviceId: string,
@@ -551,28 +580,42 @@ async function resolveStaleExe(
 ): Promise<{ belowMax: number }> {
   if (!version) return { belowMax: 0 };
   try {
-    const row = await env.DB.prepare(
+    for (let attempt = 0; attempt < STALE_RESOLVE_MAX_ATTEMPTS; attempt++) {
+      const row = await env.DB.prepare(
+        `SELECT max_version FROM device_version WHERE device_id = ?1`,
+      ).bind(deviceId).first<{ max_version: string }>();
+      const now = Math.floor(Date.now() / 1000);
+      if (!row) {
+        // 首见设备：DO NOTHING 保证并发插入只成功一个，后续走重新读取 + 语义化比较，
+        // 不会用低版本无条件覆盖高版本。
+        const ins = await env.DB.prepare(
+          `INSERT INTO device_version (device_id, max_version, updated_at) VALUES (?1,?2,?3)
+           ON CONFLICT(device_id) DO NOTHING`,
+        ).bind(deviceId, version, now).run();
+        if (Number(ins.meta?.changes ?? 0) === 1) return { belowMax: 0 };
+        continue;
+      }
+      const known = row.max_version ?? "";
+      const cmp = compareVersions(version, known);
+      if (cmp < 0) return { belowMax: 1 };  // 版本低于该设备最高版本（≠「旧副本」语义！）
+      if (cmp === 0) return { belowMax: 0 };
+      // cmp > 0：用 CAS（WHERE max_version = 刚读到的旧值）只允许“基于当前值的升级写入”。
+      // 不能用 SQL 字符串比较版本（'6.9' vs '6.26' 会判反），语义比较在 JS 里完成。
+      const upd = await env.DB.prepare(
+        `UPDATE device_version SET max_version=?2, updated_at=?3
+          WHERE device_id=?1 AND max_version=?4`,
+      ).bind(deviceId, version, now, known).run();
+      if (Number(upd.meta?.changes ?? 0) === 1) return { belowMax: 0 };
+      // 并发写入改了 max_version → 重新读取并比较（不会把更高版本降级）
+    }
+    // 极端高竞争下重试耗尽：只读一次给出保守 belowMax，不执行无条件写覆盖。
+    const last = await env.DB.prepare(
       `SELECT max_version FROM device_version WHERE device_id = ?1`,
     ).bind(deviceId).first<{ max_version: string }>();
-    const known = row?.max_version ?? "";
-    if (!known) {
-      await env.DB.prepare(
-        `INSERT INTO device_version (device_id, max_version, updated_at) VALUES (?1,?2,?3)
-         ON CONFLICT(device_id) DO UPDATE SET max_version=excluded.max_version,
-                                                updated_at=excluded.updated_at`,
-      ).bind(deviceId, version, Math.floor(Date.now() / 1000)).run();
-      return { belowMax: 0 };
-    }
-    const cmp = compareVersions(version, known);
-    if (cmp > 0) {
-      // 本事件是这台设备见过的最高版本 → 记下来（写只发生在这里）
-      await env.DB.prepare(
-        `UPDATE device_version SET max_version=?2, updated_at=?3 WHERE device_id=?1`,
-      ).bind(deviceId, version, Math.floor(Date.now() / 1000)).run();
-      return { belowMax: 0 };
-    }
-    if (cmp < 0) return { belowMax: 1 };  // 版本低于该设备最高版本（≠「旧副本」语义！）
-    return { belowMax: 0 };
+    const finalMax = last?.max_version ?? "";
+    return {
+      belowMax: finalMax && compareVersions(version, finalMax) < 0 ? 1 : 0,
+    };
   } catch (err) {
     console.error("[stale] 推断失败，降级为不推断：", err);
     return { belowMax: 0 };
@@ -1105,7 +1148,12 @@ async function handleDashboard(req: Request, url: URL, env: Env) {
 
   const html = renderDashboardHtml({ overviewBody: body, identityHtml, today });
   return withQueryTokenDeprecation(
-    new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } }),
+    new Response(html, {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "private, no-store",
+      },
+    }),
     via,
   );
 }
@@ -1714,33 +1762,53 @@ async function backfillDeviceVersion(env: Env): Promise<void> {
  *
  * 扫描范围限制在 rollup 窗口（8 天）内 —— events.ts 上有索引，代价可控。
  */
-async function markVersionBelowMax(env: Env): Promise<void> {
+export async function markVersionBelowMax(env: Env): Promise<void> {
   try {
     const windowStart = Math.floor(Date.now() / 1000) - ROLLUP_WINDOW_DAYS * 86400;
-    const rows = await env.DB.prepare(
-      `SELECT e.id AS id, e.app_version AS app_version,
-              (SELECT dv.max_version FROM device_version dv WHERE dv.device_id = e.device_id) AS max_version
-         FROM events e
-        WHERE e.version_below_max = 0 AND e.ts >= ?1 AND e.app_version <> ''
-          AND e.app_version <> (SELECT dv.max_version FROM device_version dv
-                                 WHERE dv.device_id = e.device_id)
-        LIMIT 5000`,
-    ).bind(windowStart).all<{ id: number; app_version: string; max_version: string }>();
-
-    const ids: number[] = [];
-    for (const r of rows.results ?? []) {
-      if (!r.max_version) continue;
-      if (compareVersions(r.app_version, r.max_version) < 0) ids.push(r.id);
+    const PAGE_SIZE = 5000;
+    let lastId = 0;
+    let marked = 0;
+    for (;;) {
+      // 按 id 游标分页扫描候选：语义比较必须在 JS 做（6.9 vs 6.9.0），
+      // 固定 LIMIT 5000 会被“字符串不等但语义相等/大于 max”的干扰行占满而饿死真正的 < max 行。
+      const rows = await env.DB.prepare(
+        `SELECT e.id AS id, e.app_version AS app_version,
+                (SELECT dv.max_version FROM device_version dv WHERE dv.device_id = e.device_id) AS max_version
+           FROM events e
+          WHERE e.version_below_max = 0 AND e.ts >= ?1 AND e.app_version <> ''
+            AND e.id > ?2
+            AND e.app_version <> (SELECT dv.max_version FROM device_version dv
+                                   WHERE dv.device_id = e.device_id)
+          ORDER BY e.id ASC
+          LIMIT ?3`,
+      ).bind(windowStart, lastId, PAGE_SIZE).all<{
+        id: number; app_version: string; max_version: string;
+      }>();
+      const results = rows.results ?? [];
+      if (results.length === 0) break;
+      const ids: number[] = [];
+      for (const r of results) {
+        lastId = Number(r.id);
+        if (!r.max_version) continue;
+        if (compareVersions(r.app_version, r.max_version) < 0) ids.push(Number(r.id));
+      }
+      if (ids.length > 0) {
+        for (let i = 0; i < ids.length; i += 100) {
+          const chunk = ids.slice(i, i + 100);
+          const stmts = chunk.map((id) =>
+            env.DB.prepare(
+              `UPDATE events SET version_below_max = 1 WHERE id = ?1 AND version_below_max = 0`,
+            ).bind(id),
+          );
+          await env.DB.batch(stmts);
+        }
+        marked += ids.length;
+      }
+      if (results.length < PAGE_SIZE) break;
     }
-    if (ids.length === 0) return;
-    for (let i = 0; i < ids.length; i += 100) {
-      const chunk = ids.slice(i, i + 100);
-      const stmts = chunk.map((id) =>
-        env.DB.prepare(`UPDATE events SET version_below_max = 1 WHERE id = ?1`).bind(id),
-      );
-      await env.DB.batch(stmts);
+    if (marked > 0) {
+      console.log(`[below_max] 补标 ${marked} 条「版本低于本设备最高版本」事件`);
     }
-    console.log(`[below_max] 补标 ${ids.length} 条「版本低于本设备最高版本」事件`);
   } catch (err) {
     console.error("[below_max] 历史补标失败（不影响其它聚合）：", err);
   }

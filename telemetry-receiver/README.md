@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.28**，含看板身份查询 90 天时间窗与多样本选样、反馈列表服务端分组统计与分页、`/healthz` 字段表补漏、`/healthz` 改为只读 cron 健康缓存、`store_mb` 估算补全 users/账号/闸门等表、PRAGMA 不可用按 isolate 只探测并告警一次、验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.29**，含 `resolveStaleExe` 并发 CAS 防版本降级、`markVersionBelowMax` 游标分页防饥饿、全站 `nosniff` 与看板/反馈 `Cache-Control: private, no-store`、看板身份查询 90 天时间窗与多样本选样、反馈列表服务端分组统计与分页、`/healthz` 字段表补漏、`/healthz` 改为只读 cron 健康缓存、`store_mb` 估算补全 users/账号/闸门等表、PRAGMA 不可用按 isolate 只探测并告警一次、验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -87,6 +87,20 @@ GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置 + cron 缓
 - 明文身份随 `events` 保留 90 天；`daily_rollup` 中的 `user_name/user_email` 聚合行也由 cron 按同周期清理。`user_login` 只是计数，可随普通聚合长期保留。
 - 看板身份聚合键 `UKEY` **优先稳定 `user_id`**（`u:` 前缀），缺失时依次退到小写邮箱（`e:`）/小写姓名（`n:`）；「反馈数」在 `feedbacks` 按同一 `UKEY` 一次 `GROUP BY` 聚合，不再把邮箱与姓名两表相加（同 name+email 只计 1，同名不同邮箱/不同 user_id 不串；无 `user_id` 旧行仍按邮箱/姓名兜底）。
 - 看板「用户身份与使用明细」只统计**最近 90 天**的 `events`（常量 `IDENTITY_WINDOW_DAYS = 90`，与 events 保留期一致）；身份相关的 4 条聚合查询统一带 `ts >= ?1` 时间窗，可走 `idx_events_ts` 索引做有界扫描，避免全历史分组聚合。同一 `UKEY` 存在多组姓名/邮箱变体时，身份展示显式取**事件数最多**的一组，事件数相同取最近活跃（`last_ts` 更大）的一组；累计事件数与首末活跃时间仍为所有组之和。
+
+### 设备最高版本并发与历史补标（C14.2 / C14.3）
+
+- **`resolveStaleExe` 并发防降级**：首见设备使用 `INSERT ... ON CONFLICT(device_id) DO NOTHING` 原子抢占；
+  版本升级在 JS 里用仓库既有 `compareVersions` 做语义比较（`6.9` 与 `6.9.0` 相等，不用 SQL 字符串比较），
+  再用 `UPDATE ... WHERE device_id=? AND max_version=?`（CAS 旧值）仅允许基于当前值的升级写入；
+  CAS 失败则重新读取比较并重试（最多 8 次），极端竞争耗尽时只读判断 `belowMax`、绝不无条件覆盖。
+  因此并发高/低版本事件下 `device_version.max_version` 保持最高版本，低版本事件 `version_below_max=1`。
+- **`markVersionBelowMax` 游标分页防空转饥饿**：候选查询按 `ORDER BY id ASC` + `id > ?` 游标循环分页（每页 5000），
+  不再单次 `LIMIT 5000`；字符串不等但语义相等（如 `6.9.0` vs max `6.9`）或更高的干扰行会随游标跳过，
+  不会阻塞后面真正低于 max 的行补标；重复运行幂等，仅在有补标时打印一次总数日志。
+- **响应头加固**：全站所有响应统一带 `X-Content-Type-Options: nosniff`；
+  `GET /dashboard` 与 `GET /api/feedbacks`（含未授权响应）带 `Cache-Control: private, no-store`；
+  截图（`private, max-age=300`）与 CSV 导出（`private, no-store`）原有缓存头保持。
 
 ### 现有 D1 的迁移与上线顺序
 

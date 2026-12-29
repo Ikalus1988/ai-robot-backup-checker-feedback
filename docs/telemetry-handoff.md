@@ -1,5 +1,35 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.29 变更（2026-12-29，C14.2 `resolveStaleExe` 并发降级竞态 + C14.3 `markVersionBelowMax` LIMIT 5000 饥饿 + C14.6 响应头加固）**：
+> - **C14.2 版本并发竞态修复**（`src/index.ts` `resolveStaleExe`）：
+>   旧实现在新设备并发首见时两个请求都读不到行，随后 `INSERT ... ON CONFLICT DO UPDATE SET max_version=excluded.max_version`
+>   会用后写的低版本覆盖高版本；已有设备并发升级/低版本事件也会在后写 UPDATE 时被低版本覆盖。
+>   修复：首见改为 `INSERT ... ON CONFLICT(device_id) DO NOTHING`；升级用 JS `compareVersions` 语义比较
+>   （`6.9` 与 `6.9.0` 相等，避免 SQL 字符串比较判反）后执行 CAS
+>   `UPDATE ... WHERE device_id=?1 AND max_version=?4`（旧值条件），`meta.changes=0` 则重新读取重试（最多 8 次）；
+>   重试耗尽只读判断 `belowMax`，绝不无条件写覆盖。并发下 `max_version` 保持高版本，低版本事件
+>   `version_below_max=1`，既有首见/升级/降级与语义比较口径不变。
+> - **C14.3 历史补标饥饿修复**（`src/index.ts` `markVersionBelowMax`，已导出供测试）：
+>   旧实现单次 `LIMIT 5000` 无 `ORDER BY`，会被 `app_version <> max_version` 但语义相等（`6.9.0` vs `6.9`）
+>   或更高的干扰行占满，导致后面真正低于 max 的行永远补标不到。修复：按 `id` 游标
+>   `WHERE e.id > ?2 ORDER BY e.id ASC LIMIT ?3`（每页 5000）循环扫描，语义比较仍在 JS，逐页批量
+>   `UPDATE events SET version_below_max=1 WHERE id=? AND version_below_max=0`，累计补标数后只打一条日志；
+>   重复运行幂等。扫描范围仍限 `ROLLUP_WINDOW_DAYS`（8 天）。
+> - **C14.6 响应头加固**：顶层 `fetch` 统一包装响应，全站所有响应（含 404/401/错误路径）带
+>   `X-Content-Type-Options: nosniff`；`/dashboard` 与 `/api/feedbacks` 响应（含未授权）带
+>   `Cache-Control: private, no-store`；原有 `/privacy` 公有缓存、截图 `private, max-age=300`、
+>   CSV `private, no-store` 等头保持不被覆盖。
+> - **测试（正 + 负，防假绿）**：新增 `test/hardening-c14.test.ts`（已纳入 `npm test`）：
+>   ① 用确定性交错 D1（两个并发请求都完成 SELECT max_version 后再强制高版本先写、低版本后写）覆盖
+>   已有设备升级/低版本并发与新设备并发首见：断言最终 `max_version` 为高版本、低版本事件 `version_below_max=1`；
+>   ② 语义版本 6.9 vs 6.9.0 相等、6.10.0 > 6.9.0 不回归；
+>   ③ 5005 条语义相等/更高干扰行 + 最后插入 1 条真实低于 max 行，跑 cron 断言真实行被补标、
+>   干扰行零误标、日志补标 1 条、重复运行幂等无补标；
+>   ④ `/privacy`、404、`/dashboard`、`/api/feedbacks`（成功与 401）、CSV 导出断言 nosniff 与
+>   private/no-store 响应头及原有缓存头保持。旧代码上并发降级（max 被低版本覆盖/低版本未标 below_max）、
+>   5005 行饥饿（真实行始终未补标）、响应头缺失三类用例均会失败（已人工负控）。
+> - 未部署、不改生产数据/凭据/隐私政策；无 schema/迁移变更。
+>
 > **v1.28 变更（2026-12-29，C13 看板负载/统计正确性 + C14.7 `/healthz` 字段表补漏）**：
 > - **看板身份查询加 90 天时间窗**：`src/dashboard.ts` 新增常量 `IDENTITY_WINDOW_DAYS = 90`
 >   （与 `events` 保留期一致），`loadIdentity` 的 4 条身份聚合查询（combos/devices/versions/features）
