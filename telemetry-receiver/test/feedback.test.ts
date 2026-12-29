@@ -9,6 +9,17 @@ const schema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
 
 const ctx = { waitUntil() {} } as unknown as ExecutionContext;
 
+async function runScheduled(env: Env): Promise<void> {
+  const tasks: Array<Promise<unknown>> = [];
+  const schedCtx = {
+    waitUntil(p: Promise<unknown>) {
+      tasks.push(p);
+    },
+  } as unknown as ExecutionContext;
+  worker.scheduled({} as ScheduledEvent, env, schedCtx);
+  await Promise.all(tasks);
+}
+
 // 1×1 PNG（base64）——够用来验「截图真的能取回来」
 const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
 
@@ -419,10 +430,13 @@ test("/healthz 的 store_mb 估算纳入反馈正文与截图，并暴露反馈�
     },
   } as unknown as D1Database;
 
+  const healthEnv = { ...env, DB: estimateOnly };
   const health = async () => {
+    // 新契约：/healthz 只读 cron 写入的 health_cache，先跑 cron 刷新快照
+    await runScheduled(healthEnv);
     const res = await worker.fetch(
       new Request("https://telemetry.example/healthz"),
-      { ...env, DB: estimateOnly },
+      healthEnv,
       ctx,
     );
     assert.equal(res.status, 200);

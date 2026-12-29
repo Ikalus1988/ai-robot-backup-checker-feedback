@@ -32,6 +32,7 @@ export const MIGRATIONS = [
   "migrations/2026-12-25-add-user-identity.sql",
   "migrations/2026-12-25-add-feedback.sql",
   "migrations/2026-12-25-add-user-id-columns.sql",
+  "migrations/2026-12-29-add-health-cache.sql",
 ];
 
 /**
@@ -173,7 +174,7 @@ function usage() {
   node scripts/d1-migrate.mjs --remote|--local [--config wrangler.local.toml] [--db DB] [--file migrations/<name>.sql]
 
 说明：
-  - 不传 --file 时按固定顺序应用全部 4 条迁移（幂等，可重复执行）。
+  - 不传 --file 时按固定顺序应用全部 5 条迁移（幂等，可重复执行）。
   - --db 传 D1 绑定名（默认 DB），不要写数据库名 telemetry-db（会忽略 --config 打到生产库）。
   - 测试库：--remote --config wrangler.test.toml --db DB
   - 生产库：--remote --config wrangler.local.toml --db DB`;

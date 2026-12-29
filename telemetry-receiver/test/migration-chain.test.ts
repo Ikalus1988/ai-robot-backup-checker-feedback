@@ -219,6 +219,7 @@ test("旧 schema 按文档顺序跑完全部迁移：Bearer 反馈入库 user_id
     assert.ok(columns(db, "events").includes("user_email"));
     assert.ok(columns(db, "events").includes("user_id"));
     assert.ok(columns(db, "feedbacks").includes("user_id"));
+    assert.ok(columns(db, "health_cache").includes("payload"), "迁移链应建出 /healthz 缓存表 health_cache");
 
     await addUserWithToken(db, {
       userId: "u_chain_user",

@@ -1,5 +1,40 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.27 变更（2026-12-29，C11 `/healthz` 热路径降载 + `store_mb` 补全 + PRAGMA 告警去重）**：
+> 公开 `/healthz` 之前每次请求都会执行 `readStoreSize` 全表 `SUM(LENGTH(...))`、超期 `backlog` 统计、
+> `feedbacks` 聚合、`countDeviceVersionCleanupCandidates` 的 `NOT IN (SELECT ... events)` 重查询，
+> 且线上 D1 不支持 PRAGMA（`SQLITE_AUTH`）时每次请求都重试并刷警告。
+> - **重统计移出公开热路径**：由 cron（`scheduled` → `rollupAndCleanup` 末尾）计算一次
+>   `store_mb` / `backlog_rows` / 反馈计数 / `device_version` 清理候选，写入 `health_cache`
+>   单行快照（`key='healthz'`，`payload` JSON + `updated_at`）；公开 `/healthz` 只读该缓存
+>   （外加一次 `gate` 主键点查取今日闸门用量），不再执行 `SUM(... FROM events)`、`NOT IN`、
+>   `PRAGMA` 或 `feedbacks`/`device_version` 聚合查询。
+>   缓存缺失 / 过期（48h TTL）/ 表缺失 / JSON 损坏时安全降级，不 500，既有字段类型不变：
+>   `store_mb=null`、`store_mb_source="unavailable"`、`backlog_rows=0`、反馈计数 0、
+>   `device_version_cleanup_candidates=0`、`device_version_oldest_updated_at=null`；
+>   新增 `health_cache_updated_at`（number|null）与 `health_cache_stale`（boolean）观测字段。
+>   新增幂等建表迁移（排在既有 4 条迁移之后，文件见下方固定迁移顺序与部署骨架）；
+>   未迁移时 cron 写缓存失败只 `logOnce` 告警一次，不影响 rollup/清理/存储闸门。
+> - **`store_mb` estimated 口径补全**：`events` 加入遗漏的 `user_id`；新增 `users`
+>   （含 `avatar_data` 头像，`LENGTH(avatar_data)`）、`gate`、`auth_tokens`、`verification_codes`、
+>   `auth_rate_limits`；所有表逐表独立估算，任一表/列缺失只跳过该表并记一次告警，其余仍计入，
+>   不把整个估算变成 `unavailable`（数字列/索引开销仍不计，口径已写入 README）。
+> - **PRAGMA 探测按 isolate 记忆 + `logOnce`**：线上首次 `PRAGMA page_count/page_size` 失败后
+>   记住不可用，后续不再重试且只告警一次；支持 PRAGMA 的环境仍每次读取真实页占用。
+> - **测试（正 + 负，防假绿）**：新增 `test/health-cache.test.ts`（已纳入 `npm test`）：
+>   ① 记录 `/healthz` 期间所有 `prepare` SQL，断言不出现 `PRAGMA` / `FROM events` / `NOT IN` /
+>   `SUM(` / `FROM feedbacks` / `FROM device_version`，且确实读取 `health_cache` 并返回 200；
+>   ② cron 后 `health_cache` 写入且 `/healthz` 读到缓存，直接插入大数据后不跑 cron 时 `/healthz`
+>   数值不变，下一次 cron 后 `store_mb` 与反馈计数更新；
+>   ③ 分别向 `events.user_id`、`users.avatar_data`（150KB）、`gate`、`auth_tokens`、
+>   `verification_codes`、`auth_rate_limits` 写入大值，cron 后 `store_mb` 逐项上升；
+>   ④ 缺失新表时 cron 不崩溃且 `store_mb_source="estimated"`；
+>   ⑤ 缓存缺失/过期/坏 JSON/`health_cache` 表缺失时 `/healthz` 200 且字段类型不变、`health_cache_stale=true`；
+>   ⑥ PRAGMA 失败时两次 cron 只探测一次、只告警一次。旧代码上 SQL 断言、缓存不变/更新、
+>   `users`/`user_id` 估算覆盖、PRAGMA 单次告警等用例均会失败（已人工负控）。
+> - 未部署、不改生产数据/配置；`/healthz` 既有字段语义与类型不变，仅统计值改为 cron 缓存口径
+>   （部署后需等首次 cron 或有缓存后才有非降级观测值；如需立即有值可手动触发一次 cron）。
+>
 > **v1.26 变更（2026-12-27，验证码邮件发信地址可配置 + reply_to）**：
 > 按送达性建议调整验证码邮件的发信通道：**代码只提供可配置能力，缺省保持现状，未部署、未改 DNS、未动凭据**。
 > - 新增 `[vars] MAIL_FROM`（可选）：`auth.ts` 构造 `ResendEmailSender` 时传入；不配 = 缺省
@@ -121,13 +156,15 @@
 > **v1.21 变更（2026-12-27，旧库迁移链修复：`feedbacks.user_id`、幂等补列、文档顺序与集成测试）**：
 > - **旧库固定升级顺序**（README 与本文统一）：
 >   `migrations/2026-12-25-add-auth-tables.sql` → `migrations/2026-12-25-add-user-identity.sql` →
->   `migrations/2026-12-25-add-feedback.sql` → `migrations/2026-12-25-add-user-id-columns.sql`。
+>   `migrations/2026-12-25-add-feedback.sql` → `migrations/2026-12-25-add-user-id-columns.sql` →
+>   `migrations/2026-12-29-add-health-cache.sql`。
 >   全部迁移文件均被引用；示例命令统一用绑定名 `--db DB` / `wrangler d1 execute DB`
 >   （禁止写库名 `telemetry-db`，否则 `--config` 被忽略、可能误打生产库）；测试环境显式
 >   `--config wrangler.test.toml`，生产环境 `--config wrangler.local.toml`。
 > - **schema/迁移一致**：`migrations/2026-12-25-add-feedback.sql` 的 `feedbacks` 补上
 >   `user_id TEXT NOT NULL DEFAULT ''`（与 `schema.sql`、`src/feedback.ts` 的 INSERT 一致）；
->   旧库此前已跑过旧版 add-feedback 时，由第 4 条 `migrations/2026-12-25-add-user-id-columns.sql` 幂等补列。
+>   旧库此前已跑过旧版 add-feedback 时，由第 4 条 `migrations/2026-12-25-add-user-id-columns.sql` 幂等补列；
+>   第 5 条 `migrations/2026-12-29-add-health-cache.sql` 建 `/healthz` 缓存表（幂等 `CREATE TABLE IF NOT EXISTS`）。
 > - **幂等补列**：新增迁移助手 `telemetry-receiver/scripts/d1-migrate.mjs`。SQLite 的
 >   `ALTER TABLE ADD COLUMN` 不支持 `IF NOT EXISTS`；助手按固定顺序应用迁移，并在每条 ALTER 前对
 >   对应表查 `pragma_table_info`：列已存在则跳过（不报错、不阻断另一张表，`events` / `feedbacks` 互不影响）。
@@ -595,6 +632,7 @@ npx wrangler d1 execute DB --remote --config wrangler.local.toml --file schema.s
 #   migrations/2026-12-25-add-user-identity.sql
 #   migrations/2026-12-25-add-feedback.sql
 #   migrations/2026-12-25-add-user-id-columns.sql
+#   migrations/2026-12-29-add-health-cache.sql
 node scripts/d1-migrate.mjs --remote --config wrangler.local.toml --db DB
 # 测试库把 --config 换成 wrangler.test.toml；参数必须是绑定名 DB，不要写库名 telemetry-db。
 npx wrangler deploy --config wrangler.local.toml     # → https://telemetry-receiver.<子域>.workers.dev

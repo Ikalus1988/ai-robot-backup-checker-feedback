@@ -1117,53 +1117,277 @@ async function handleDashboard(req: Request, url: URL, env: Env) {
 // （PRAGMA page_count * page_size）；D1 对 PRAGMA 的支持有限，失败时退回
 // 「按内容长度估算」，并在返回值里标明来源（page_count / estimated / unavailable），
 // **不把估算值伪装成精确值**。
+//
+// PRAGMA 探测结果按 isolate 记忆：线上 D1 实测不支持 PRAGMA（SQLITE_AUTH），
+// 记住不可用后不再重试，并且只告警一次，避免 cron/观测每次调用都刷警告日志。
+let pragmaPageCountAvailable: boolean | null = null;
+
 async function readStoreSize(env: Env): Promise<{ mb: number | null; source: string }> {
-  try {
-    const pages = await env.DB.prepare("PRAGMA page_count").first<{ page_count: number }>();
-    const size = await env.DB.prepare("PRAGMA page_size").first<{ page_size: number }>();
-    const bytes = Number(pages?.page_count) * Number(size?.page_size);
-    if (Number.isFinite(bytes) && bytes > 0) {
-      return { mb: Math.round((bytes / 1048576) * 100) / 100, source: "page_count" };
+  if (pragmaPageCountAvailable !== false) {
+    try {
+      const pages = await env.DB.prepare("PRAGMA page_count").first<{ page_count: number }>();
+      const size = await env.DB.prepare("PRAGMA page_size").first<{ page_size: number }>();
+      const bytes = Number(pages?.page_count) * Number(size?.page_size);
+      pragmaPageCountAvailable = true;
+      if (Number.isFinite(bytes) && bytes > 0) {
+        return { mb: Math.round((bytes / 1048576) * 100) / 100, source: "page_count" };
+      }
+    } catch (err) {
+      pragmaPageCountAvailable = false;
+      logOnce(
+        "store.pragma_unavailable",
+        "warn",
+        `[store] PRAGMA 不可用（D1 不支持），退回内容长度估算（本 isolate 仅告警一次）：${
+          err instanceof Error ? err.message : err
+        }`,
+      );
     }
-  } catch (err) {
-    console.warn("[store] PRAGMA page_count 不可用，退回估算：", err instanceof Error ? err.message : err);
   }
-  try {
-    const r = await env.DB.prepare(
-      `SELECT (SELECT COALESCE(SUM(LENGTH(event_id)+LENGTH(device_id)+LENGTH(name)+LENGTH(tag)+LENGTH(app_version)+LENGTH(os)+LENGTH(user_name)+LENGTH(user_email)),0) FROM events)
-            + (SELECT COALESCE(SUM(LENGTH(device_id)),0) FROM first_seen)
-            + (SELECT COALESCE(SUM(LENGTH(day)+LENGTH(metric)+LENGTH(dim)),0) FROM daily_rollup) AS bytes`,
-    ).first<{ bytes: number }>();
-    let bytes = Number(r?.bytes);
-    if (!Number.isFinite(bytes)) bytes = 0;
-    // 反馈正文与截图（含 base64）同样占 D1 空间，必须纳入 store_mb 估算；
-    // 表尚未迁移时单独兜底，不让整个估计算法失效。
+
+  // 逐表独立估算：任一新表/旧表尚未迁移只跳过该表，不让整个估算变成 unavailable。
+  // 口径（estimated）：
+  //   events（含 user_id 等文本列）、first_seen、daily_rollup、
+  //   feedbacks、feedback_screenshots（含 base64）、device_version、
+  //   users（含 avatar_data 头像）、gate、auth_tokens、verification_codes、auth_rate_limits。
+  // 数字列/索引开销不计入（因此是偏低的近似值，来源字段如实标注 estimated）。
+  const tableQueries: Array<{ name: string; sql: string }> = [
+    {
+      name: "events",
+      sql: `SELECT COALESCE(SUM(LENGTH(event_id)+LENGTH(device_id)+LENGTH(name)+LENGTH(tag)+LENGTH(app_version)+LENGTH(os)+LENGTH(user_name)+LENGTH(user_email)+LENGTH(user_id)),0) AS bytes FROM events`,
+    },
+    {
+      name: "first_seen",
+      sql: `SELECT COALESCE(SUM(LENGTH(device_id)),0) AS bytes FROM first_seen`,
+    },
+    {
+      name: "daily_rollup",
+      sql: `SELECT COALESCE(SUM(LENGTH(day)+LENGTH(metric)+LENGTH(dim)),0) AS bytes FROM daily_rollup`,
+    },
+    {
+      name: "feedbacks",
+      sql: `SELECT COALESCE(SUM(LENGTH(feedback_id)+LENGTH(device_id)+LENGTH(kind)+LENGTH(title)+LENGTH(description)+LENGTH(contact)+LENGTH(reporter)+LENGTH(user_name)+LENGTH(user_email)+LENGTH(user_id)+LENGTH(app_version)+LENGTH(os_info)+LENGTH(page)+LENGTH(last_error)+LENGTH(screenshot_note)+LENGTH(status)+LENGTH(admin_note)),0) AS bytes FROM feedbacks`,
+    },
+    {
+      name: "feedback_screenshots",
+      sql: `SELECT COALESCE(SUM(LENGTH(feedback_id)+LENGTH(name)+LENGTH(content_type)+LENGTH(data_base64)+LENGTH(storage)+LENGTH(object_key)),0) AS bytes FROM feedback_screenshots`,
+    },
+    {
+      name: "device_version",
+      sql: `SELECT COALESCE(SUM(LENGTH(device_id)+LENGTH(max_version)),0) AS bytes FROM device_version`,
+    },
+    {
+      name: "users",
+      sql: `SELECT COALESCE(SUM(LENGTH(user_id)+LENGTH(email)+LENGTH(phone)+LENGTH(nickname)+LENGTH(avatar_data)+LENGTH(avatar_type)),0) AS bytes FROM users`,
+    },
+    {
+      name: "gate",
+      sql: `SELECT COALESCE(SUM(LENGTH(day)),0) AS bytes FROM gate`,
+    },
+    {
+      name: "auth_tokens",
+      sql: `SELECT COALESCE(SUM(LENGTH(token_hash)+LENGTH(user_id)+LENGTH(device_id)),0) AS bytes FROM auth_tokens`,
+    },
+    {
+      name: "verification_codes",
+      sql: `SELECT COALESCE(SUM(LENGTH(channel)+LENGTH(target)+LENGTH(code_hash)+LENGTH(ip)),0) AS bytes FROM verification_codes`,
+    },
+    {
+      name: "auth_rate_limits",
+      sql: `SELECT COALESCE(SUM(LENGTH(bucket_key)),0) AS bytes FROM auth_rate_limits`,
+    },
+  ];
+
+  let bytes = 0;
+  let succeeded = 0;
+  for (const table of tableQueries) {
     try {
-      const fb = await env.DB.prepare(
-        `SELECT (SELECT COALESCE(SUM(LENGTH(feedback_id)+LENGTH(device_id)+LENGTH(kind)+LENGTH(title)+LENGTH(description)+LENGTH(contact)+LENGTH(reporter)+LENGTH(user_name)+LENGTH(user_email)+LENGTH(user_id)+LENGTH(app_version)+LENGTH(os_info)+LENGTH(page)+LENGTH(last_error)+LENGTH(screenshot_note)+LENGTH(status)+LENGTH(admin_note)),0) FROM feedbacks)
-              + (SELECT COALESCE(SUM(LENGTH(feedback_id)+LENGTH(name)+LENGTH(content_type)+LENGTH(data_base64)+LENGTH(storage)+LENGTH(object_key)),0) FROM feedback_screenshots) AS bytes`,
-      ).first<{ bytes: number }>();
-      bytes += Number(fb?.bytes ?? 0);
+      const r = await env.DB.prepare(table.sql).first<{ bytes: number }>();
+      const n = Number(r?.bytes ?? 0);
+      if (!Number.isFinite(n) || n < 0) throw new Error("估算 SQL 返回了非法字节数");
+      bytes += n;
+      succeeded += 1;
     } catch (err) {
-      console.warn("[store] 反馈表体积估算不可用（表可能尚未创建）：", err instanceof Error ? err.message : err);
+      logOnce(
+        `store.estimate.${table.name}`,
+        "warn",
+        `[store] ${table.name} 体积估算不可用（表/列可能尚未迁移），已跳过：${
+          err instanceof Error ? err.message : err
+        }`,
+      );
     }
-    // device_version 每台设备一行，同样占 D1 空间，必须纳入 store_mb 估算；
-    // 表缺失时单独兜底，不影响其它表的估算。
-    try {
-      const dv = await env.DB.prepare(
-        `SELECT COALESCE(SUM(LENGTH(device_id)+LENGTH(max_version)),0) AS bytes FROM device_version`,
-      ).first<{ bytes: number }>();
-      bytes += Number(dv?.bytes ?? 0);
-    } catch (err) {
-      console.warn("[store] device_version 体积估算不可用（表可能尚未创建）：", err instanceof Error ? err.message : err);
-    }
-    if (Number.isFinite(bytes)) {
-      return { mb: Math.round((bytes / 1048576) * 100) / 100, source: "estimated" };
-    }
-  } catch (err) {
-    console.error("[store] 存储大小估算失败：", err instanceof Error ? err.message : err);
+  }
+  if (succeeded > 0 && Number.isFinite(bytes)) {
+    return { mb: Math.round((bytes / 1048576) * 100) / 100, source: "estimated" };
   }
   return { mb: null, source: "unavailable" };
+}
+
+// ── /healthz 观测缓存 ─────────────────────────────────────────
+// 公开 /healthz 不能做全表扫：store_mb、超期 backlog、反馈计数、device_version 候选
+// 都由 cron 计算后写入 health_cache（单行 key='healthz'），healthz 只读这行缓存。
+// 缓存缺失/过期/表缺失/内容损坏时安全降级为固定类型的默认值（不 500）。
+const HEALTH_CACHE_KEY = "healthz";
+const HEALTH_CACHE_TTL_SECONDS = 48 * 3600;
+
+interface HealthSnapshotValues {
+  store_mb: number | null;
+  store_mb_source: string;
+  backlog_rows: number;
+  feedback_today: number;
+  feedback_total: number;
+  feedback_open: number;
+  device_version_cleanup_candidates: number;
+  device_version_oldest_updated_at: number | null;
+}
+
+interface CachedHealth extends HealthSnapshotValues {
+  cache_updated_at: number | null;
+  cache_stale: boolean;
+}
+
+function degradedHealthCache(updatedAt: number | null = null): CachedHealth {
+  return {
+    store_mb: null,
+    store_mb_source: "unavailable",
+    backlog_rows: 0,
+    feedback_today: 0,
+    feedback_total: 0,
+    feedback_open: 0,
+    device_version_cleanup_candidates: 0,
+    device_version_oldest_updated_at: null,
+    cache_updated_at: updatedAt,
+    cache_stale: true,
+  };
+}
+
+async function readFeedbackHealthCounts(
+  env: Env,
+  dayStart: number,
+): Promise<{ today: number; total: number; open: number }> {
+  try {
+    const r = await env.DB.prepare(
+      `SELECT COUNT(*) AS c,
+              SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END) AS today,
+              SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open
+         FROM feedbacks`,
+    ).bind(dayStart).first<{ c: number; today: number | null; open: number | null }>();
+    return {
+      total: Number(r?.c ?? 0),
+      today: Number(r?.today ?? 0),
+      open: Number(r?.open ?? 0),
+    };
+  } catch (err) {
+    logOnce(
+      "health_cache.feedback_counts",
+      "warn",
+      `[health-cache] 反馈计数不可用（表可能尚未创建），按 0 记录：${
+        err instanceof Error ? err.message : err
+      }`,
+    );
+    return { today: 0, total: 0, open: 0 };
+  }
+}
+
+async function readDeviceVersionHealth(
+  env: Env,
+  retention: number,
+  nowSec: number,
+): Promise<{ candidates: number; oldest_updated_at: number | null }> {
+  try {
+    const cutoff = nowSec - retention * 86400;
+    return await countDeviceVersionCleanupCandidates(env, cutoff);
+  } catch (err) {
+    logOnce(
+      "health_cache.device_version",
+      "warn",
+      `[health-cache] device_version 清理候选统计不可用，按 0/null 记录：${
+        err instanceof Error ? err.message : err
+      }`,
+    );
+    return { candidates: 0, oldest_updated_at: null };
+  }
+}
+
+async function writeHealthCache(env: Env, values: HealthSnapshotValues): Promise<void> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  try {
+    await env.DB.prepare(
+      `INSERT INTO health_cache (key, payload, updated_at) VALUES (?1, ?2, ?3)
+       ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`,
+    )
+      .bind(HEALTH_CACHE_KEY, JSON.stringify(values), nowSec)
+      .run();
+  } catch (err) {
+    logOnce(
+      "health_cache.write",
+      "warn",
+      `[health-cache] 缓存写入失败（表可能尚未迁移）：${
+        err instanceof Error ? err.message : err
+      }`,
+    );
+  }
+}
+
+async function readHealthCache(
+  env: Env,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<CachedHealth> {
+  try {
+    const row = await env.DB.prepare(
+      `SELECT payload, updated_at FROM health_cache WHERE key = ?1`,
+    )
+      .bind(HEALTH_CACHE_KEY)
+      .first<{ payload: string; updated_at: number }>();
+    if (!row) return degradedHealthCache(null);
+    const updatedAt = Number(row.updated_at);
+    if (!Number.isFinite(updatedAt)) return degradedHealthCache(null);
+    if (nowSec - updatedAt > HEALTH_CACHE_TTL_SECONDS) return degradedHealthCache(updatedAt);
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(String(row.payload));
+    } catch {
+      return degradedHealthCache(updatedAt);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return degradedHealthCache(updatedAt);
+    }
+    const obj = parsed as Record<string, unknown>;
+    const nonNegNumber = (value: unknown, fallback = 0): number => {
+      const n = Number(value);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
+    const storeMb = obj.store_mb;
+    const oldestRaw = obj.device_version_oldest_updated_at;
+    return {
+      store_mb:
+        storeMb === null || storeMb === undefined
+          ? null
+          : typeof storeMb === "number" && Number.isFinite(storeMb)
+            ? storeMb
+            : null,
+      store_mb_source:
+        typeof obj.store_mb_source === "string" ? obj.store_mb_source : "unavailable",
+      backlog_rows: nonNegNumber(obj.backlog_rows),
+      feedback_today: nonNegNumber(obj.feedback_today),
+      feedback_total: nonNegNumber(obj.feedback_total),
+      feedback_open: nonNegNumber(obj.feedback_open),
+      device_version_cleanup_candidates: nonNegNumber(obj.device_version_cleanup_candidates),
+      device_version_oldest_updated_at:
+        typeof oldestRaw === "number" && Number.isFinite(oldestRaw) ? oldestRaw : null,
+      cache_updated_at: updatedAt,
+      cache_stale: false,
+    };
+  } catch (err) {
+    logOnce(
+      "health_cache.read",
+      "warn",
+      `[healthz] 健康缓存读取不可用（表可能尚未迁移），返回降级默认值：${
+        err instanceof Error ? err.message : err
+      }`,
+    );
+    return degradedHealthCache(null);
+  }
 }
 
 // ── device_version 保留期清理（默认 dry-run 只计数，不真删）──────
@@ -1268,38 +1492,16 @@ export async function cleanupDeviceVersion(
 // ── 健康检查：给监控看闸门用量 ────────────────────────────────
 async function handleHealth(env: Env) {
   const day = new Date().toISOString().slice(0, 10);
-  const dayStart = Math.floor(new Date(day + "T00:00:00Z").getTime() / 1000);
   const g = await readGate(env, day);
   // 阈值统一走解析函数：缺失/非法 → 抛 ConfigError → 顶层 500（响亮），不再静默失效
   const reqLimit = requirePositiveInt(env, "GATE_REQ_DAY");
   const evtLimit = requirePositiveInt(env, "GATE_EVT_DAY");
   const retention = requirePositiveInt(env, "RETENTION_DAYS");
   const backlog = resolveBacklogLimit(env);
-  const store = await readStoreSize(env);
-  // 超期未清行数：存储闸门的真实判据（与 cron 里判定暂停用的是同一个口径）
-  const overdue = await env.DB.prepare(
-    `SELECT COUNT(*) AS c FROM events WHERE ts < strftime('%s','now', ?1)`,
-  ).bind(`-${retention} days`).first<{ c: number }>();
-  const backlogRows = Number(overdue?.c ?? 0);
-  // 今日反馈数（只读观测）。⚠️ feedbacks 表可能还没迁移（先部署代码后建表的窗口期），
-  //    查不到就报 0，绝不让 healthz 挂掉 —— 监控最怕的就是健康检查本身失败。
-  let feedbackToday = 0;
-  let feedbackTotal = 0;
-  let feedbackOpen = 0;
-  try {
-    const r = await env.DB.prepare(
-      `SELECT COUNT(*) AS c,
-              SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END) AS today,
-              SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END) AS open
-         FROM feedbacks`,
-    ).bind(dayStart).first<{ c: number; today: number | null; open: number | null }>();
-    feedbackTotal = Number(r?.c ?? 0);
-    feedbackToday = Number(r?.today ?? 0);
-    feedbackOpen = Number(r?.open ?? 0);
-  } catch (err) {
-    console.warn("[health] 反馈计数不可用（表可能尚未创建）：", err instanceof Error ? err.message : err);
-  }
-  // 反馈通道独立日闸门用量（gate 表的 feedback:<day> 行）
+  // 重统计（store_mb / 超期 backlog / 反馈计数 / device_version 候选）不再在公开热路径里算：
+  // 只读 cron 写入的 health_cache；缺失/过期/表缺失时读函数返回固定类型的降级默认值。
+  const cached = await readHealthCache(env);
+  // 反馈通道独立日闸门用量（gate 表的 feedback:<day> 行，主键点查，非重统计）
   let feedbackGateCount = 0;
   try {
     const fg = await env.DB.prepare(
@@ -1307,25 +1509,17 @@ async function handleHealth(env: Env) {
     ).bind(feedbackGateDayKey(day)).first<{ req_count: number }>();
     feedbackGateCount = Number(fg?.req_count ?? 0);
   } catch (err) {
-    console.warn("[health] 反馈闸门计数不可用：", err instanceof Error ? err.message : err);
+    logOnce(
+      "health_cache.feedback_gate",
+      "warn",
+      `[health] 反馈闸门计数不可用：${err instanceof Error ? err.message : err}`,
+    );
   }
   const feedbackEnabled = resolveFeedbackEnabled(env);
   const feedbackGateLimit = resolveFeedbackGateLimit(env);
   const feedbackRetentionDays = resolveFeedbackRetentionDays(env);
   const feedbackCleanupDelete = resolveFeedbackRetentionDelete(env);
-  // device_version 保留期候选（只读观测）：默认不删，这里只暴露「可清理条数 / 最老时间」。
-  // 表缺失/查询失败时降级为 0/null，不让 /healthz 挂掉。
   const deviceVersionCleanupDelete = resolveDeviceVersionRetentionDelete(env);
-  let deviceVersionCandidates = 0;
-  let deviceVersionOldest: number | null = null;
-  try {
-    const dvCutoff = Math.floor(Date.now() / 1000) - retention * 86400;
-    const dvStats = await countDeviceVersionCleanupCandidates(env, dvCutoff);
-    deviceVersionCandidates = dvStats.candidates;
-    deviceVersionOldest = dvStats.oldest_updated_at;
-  } catch (err) {
-    console.warn("[health] device_version 清理候选统计不可用：", err instanceof Error ? err.message : err);
-  }
   // D1 里的计数是全局精确的（受理路径每请求都写）。
   // pending_dropped 是本 isolate 尚未落库的丢弃数（节流窗口内），仅供参考。
   return json(200, {
@@ -1345,9 +1539,9 @@ async function handleHealth(env: Env) {
     ...getAuthHealthInfo(env),
     // 应用内反馈通道（免用户 API Key）：开关 + 今日/累计/待处理条数 + 独立日闸门（只读观测）
     feedback_enabled: feedbackEnabled,
-    feedback_today: feedbackToday,
-    feedback_total: feedbackTotal,
-    feedback_open: feedbackOpen,
+    feedback_today: cached.feedback_today,
+    feedback_total: cached.feedback_total,
+    feedback_open: cached.feedback_open,
     feedback_gate_count: feedbackGateCount,
     feedback_gate_limit: feedbackGateLimit,
     feedback_gate_paused: g.paused === 1,
@@ -1355,8 +1549,8 @@ async function handleHealth(env: Env) {
     feedback_cleanup_delete_enabled: feedbackCleanupDelete,
     // device_version 保留期 dry-run 观测（默认不删；新增字段，不改变既有字段）
     device_version_retention_days: retention,
-    device_version_cleanup_candidates: deviceVersionCandidates,
-    device_version_oldest_updated_at: deviceVersionOldest,
+    device_version_cleanup_candidates: cached.device_version_cleanup_candidates,
+    device_version_oldest_updated_at: cached.device_version_oldest_updated_at,
     device_version_cleanup_delete_enabled: deviceVersionCleanupDelete,
     // 限流配置（注意是 per-isolate，不是全局精确）
     rate_limit_per_min: resolveRateLimit(env),
@@ -1368,11 +1562,14 @@ async function handleHealth(env: Env) {
     // 存储闸门：真实判据是「超期未清行数」，阈值可配
     backlog_limit_rows: backlog.limit,
     backlog_limit_source: backlog.source,
-    backlog_rows: backlogRows,
+    backlog_rows: cached.backlog_rows,
     // 真实存储大小（只读观测）。⚠️ 旧的 store_limit_mb 字段已移除 ——
     // 它回显的是一个从没生效过的「MB 预算」，会误导运维以为有存储预算在把关。
-    store_mb: store.mb,
-    store_mb_source: store.source,
+    store_mb: cached.store_mb,
+    store_mb_source: cached.store_mb_source,
+    // cron 健康缓存新鲜度（只读观测；缓存缺失/过期时 stale=true 且上面的统计字段降级）
+    health_cache_updated_at: cached.cache_updated_at,
+    health_cache_stale: cached.cache_stale,
   });
 }
 
@@ -1653,6 +1850,35 @@ async function rollupAndCleanup(env: Env) {
   } else {
     console.log(
       `[gate] 存储闸门正常：超期未清 ${overdueRows} 行 ≤ 阈值 ${backlog.limit} 行（来源 ${backlog.source}）`,
+    );
+  }
+
+  // 4) 健康检查观测缓存：把 store_mb / 超期 backlog / 反馈计数 / device_version 候选
+  //    的重统计集中到 cron 里算一次并写入 health_cache，公开 /healthz 只读缓存。
+  //    缓存表缺失或计算失败不影响聚合/清理/存储闸门（/healthz 会安全降级）。
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const dayStart = Math.floor(nowSec / 86400) * 86400;
+    const store = await readStoreSize(env);
+    const feedback = await readFeedbackHealthCounts(env, dayStart);
+    const dv = await readDeviceVersionHealth(env, retention, nowSec);
+    await writeHealthCache(env, {
+      store_mb: store.mb,
+      store_mb_source: store.source,
+      backlog_rows: overdueRows,
+      feedback_today: feedback.today,
+      feedback_total: feedback.total,
+      feedback_open: feedback.open,
+      device_version_cleanup_candidates: dv.candidates,
+      device_version_oldest_updated_at: dv.oldest_updated_at,
+    });
+  } catch (err) {
+    logOnce(
+      "health_cache.compute",
+      "warn",
+      `[health-cache] 快照计算失败（不影响聚合/清理）：${
+        err instanceof Error ? err.message : err
+      }`,
     );
   }
 }
