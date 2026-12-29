@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.26**，含验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.27**，含 `/healthz` 改为只读 cron 健康缓存、`store_mb` 估算补全 users/账号/闸门等表、PRAGMA 不可用按 isolate 只探测并告警一次、验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -56,7 +56,7 @@ PATCH /api/feedbacks/:id       更新反馈状态/备注（看板口令）
 GET  /api/feedbacks/:id/screenshots/:sid  反馈截图二进制（看板口令）
 GET  /api/export/feedbacks     反馈 CSV 导出（看板口令，UTF-8 BOM）
 GET  /dashboard     看板（Authorization: Bearer <口令>，兼容 ?token=）
-GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置
+GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置 + cron 缓存的观测值
 ```
 
 **`POST /api/send` 必须带 `X-Ingest-Key` 头**（值由部署方通过 CF secret `INGEST_KEY` 下发）。
@@ -95,6 +95,7 @@ GET  /healthz       存活 + 今日闸门用量 + 限流/存储配置
 2. `migrations/2026-12-25-add-user-identity.sql` —— `events.user_name` / `events.user_email`
 3. `migrations/2026-12-25-add-feedback.sql` —— 建 `feedbacks`（含 `user_id`）/ `feedback_screenshots`（`CREATE ... IF NOT EXISTS`）
 4. `migrations/2026-12-25-add-user-id-columns.sql` —— `events.user_id`；`feedbacks.user_id` 已有则跳过（旧版 `add-feedback` 留下的表在这里补齐）
+5. `migrations/2026-12-29-add-health-cache.sql` —— 建 `/healthz` 观测缓存表 `health_cache`（`CREATE TABLE IF NOT EXISTS`；未迁移时 `/healthz` 安全降级、cron 写缓存失败只记一次告警，不影响聚合/清理）
 
 推荐用迁移助手按上面的固定顺序一次执行（`ALTER TABLE ADD COLUMN` 不支持 `IF NOT EXISTS`，助手会在每条 ALTER 前对对应表先查 `pragma_table_info`：已存在列跳过、不报错，也不会阻断另一张表）：
 
@@ -114,7 +115,7 @@ node scripts/d1-migrate.mjs --remote --config wrangler.local.toml --db DB
 > npx wrangler d1 execute DB --remote --config wrangler.test.toml --file migrations/2026-12-25-add-auth-tables.sql
 > ```
 
-只跑单个迁移文件：`node scripts/d1-migrate.mjs --remote --config wrangler.local.toml --db DB --file migrations/<文件名>`；只含 `CREATE ... IF NOT EXISTS` 的 `migrations/2026-12-25-add-auth-tables.sql` / `migrations/2026-12-25-add-feedback.sql` 也可直接 `npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migrations/<文件名>`（`migrations/2026-12-25-add-user-identity.sql` / `migrations/2026-12-25-add-user-id-columns.sql` 含裸 `ADD COLUMN`，请走迁移助手以保证幂等）。
+只跑单个迁移文件：`node scripts/d1-migrate.mjs --remote --config wrangler.local.toml --db DB --file migrations/<文件名>`；只含 `CREATE ... IF NOT EXISTS` 的 `migrations/2026-12-25-add-auth-tables.sql` / `migrations/2026-12-25-add-feedback.sql` / `migrations/2026-12-29-add-health-cache.sql` 也可直接 `npx wrangler d1 execute DB --remote --config wrangler.local.toml --file migrations/<文件名>`（`migrations/2026-12-25-add-user-identity.sql` / `migrations/2026-12-25-add-user-id-columns.sql` 含裸 `ADD COLUMN`，请走迁移助手以保证幂等）。
 
 严格按以下顺序上线：
 
@@ -359,7 +360,7 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 
 ### 迁移
 
-既有库统一按上面「现有 D1 的迁移与上线顺序」执行全部 4 条迁移（`add-auth-tables` → `add-user-identity` → `add-feedback` → `add-user-id-columns`；用 `node scripts/d1-migrate.mjs --remote --config wrangler.test.toml --db DB` 或 `wrangler.local.toml`，幂等可重复执行）。`add-feedback.sql` 建出的 `feedbacks` 已含 `user_id`；旧库若已跑过旧版 `add-feedback.sql`，由 `add-user-id-columns.sql` 的幂等补列补上。新库直接跑 `schema.sql` 即可，不需要迁移。
+既有库统一按上面「现有 D1 的迁移与上线顺序」执行全部 5 条迁移（`add-auth-tables` → `add-user-identity` → `add-feedback` → `add-user-id-columns` → `add-health-cache`；用 `node scripts/d1-migrate.mjs --remote --config wrangler.test.toml --db DB` 或 `wrangler.local.toml`，幂等可重复执行）。`add-feedback.sql` 建出的 `feedbacks` 已含 `user_id`；旧库若已跑过旧版 `add-feedback.sql`，由 `add-user-id-columns.sql` 的幂等补列补上。新库直接跑 `schema.sql` 即可，不需要迁移，`schema.sql` 已含 `health_cache` 表。
 反馈闸门复用现有 `gate` 表（`feedback:<day>` 行），**不需要新迁移**。
 
 ## 账号认证 OTP：并发原子限流口径（v1.19）
@@ -411,17 +412,19 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 | `retention_days` | 明细保留天数 |
 | `rate_limit_per_min` / `rate_limit_scope` | 限流阈值与作用域（`per-isolate`） |
 | `backlog_limit_rows` / `backlog_limit_source` | 存储闸门阈值（行数）及其来源（`config`/`legacy`/`default`） |
-| `backlog_rows` | 当前**超期未清**的行数（存储闸门的真实判据） |
-| `store_mb` / `store_mb_source` | 库占用（MB）与来源（`page_count`/`estimated`/`unavailable`） |
+| `backlog_rows` | 当前**超期未清**的行数（存储闸门的真实判据；读 cron 缓存的健康快照） |
+| `store_mb` / `store_mb_source` | 库占用（MB）与来源（`page_count`/`estimated`/`unavailable`；读 cron 缓存的健康快照） |
+| `health_cache_updated_at` | 健康快照缓存写入时间（Unix 秒；缓存缺失/表缺失时为 `null`） |
+| `health_cache_stale` | 健康快照是否不可用/已过期（`true` 时上面的 `store_mb`/`backlog_rows`/反馈计数/`device_version_*` 统计字段降级为默认值） |
 | `feedback_enabled` | 应用内反馈通道是否开启（由 `FEEDBACK_ENABLED` 决定，默认 `true`） |
-| `feedback_today` / `feedback_total` / `feedback_open` | 今日 / 累计 / 待处理（`status='open'`）反馈条数（只读观测；表还没迁移时报 0，不让 healthz 挂掉） |
+| `feedback_today` / `feedback_total` / `feedback_open` | 今日 / 累计 / 待处理（`status='open'`）反馈条数（只读观测；读 cron 缓存的健康快照，缓存缺失/过期/表缺失时报 0，不让 healthz 挂掉） |
 | `feedback_gate_count` / `feedback_gate_limit` | 反馈独立日闸门今日已受理数 / 上限（`FEEDBACK_GATE_PER_DAY`） |
 | `feedback_gate_paused` | 反馈通道是否因存储闸门 `paused=1` 停收 |
 | `feedback_retention_days` | 反馈/截图保留天数（默认 90） |
 | `feedback_cleanup_delete_enabled` | cron 是否真正执行反馈删除（`false` = 仅 dry-run 计数，owner 确认后才置 `1`） |
 | `device_version_retention_days` | `device_version` 保留期口径天数（与 `RETENTION_DAYS` 一致） |
-| `device_version_cleanup_candidates` | 按保留期口径可清理的 `device_version` 条数（只读统计，默认不删） |
-| `device_version_oldest_updated_at` | 可清理候选中最老的 `updated_at`（Unix 秒；无候选为 `null`） |
+| `device_version_cleanup_candidates` | 按保留期口径可清理的 `device_version` 条数（只读统计，默认不删；读 cron 缓存的健康快照） |
+| `device_version_oldest_updated_at` | 可清理候选中最老的 `updated_at`（Unix 秒；无候选/缓存降级为 `null`） |
 | `device_version_cleanup_delete_enabled` | cron 是否真正执行 `device_version` 删除（默认 `false` = 仅 dry-run 计数，owner 确认后才可置 `1`） |
 
 ⚠️ **`store_limit_mb` 字段已移除** —— 它回显的是一个**从来没生效过**的「MB 预算」
@@ -429,9 +432,17 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 现在真实库大小改由 `store_mb` 只读暴露；`store_mb_source` 说明它是精确值还是估算值。
 
 ⚠️ **D1 不允许 `PRAGMA page_count`**（实测报 `D1_ERROR: not authorized: SQLITE_AUTH`），
-所以线上 `store_mb` 通常是 `estimated`（按内容长度估算，不含索引开销，偏低）。
-`estimated` 口径包含 `events` / `first_seen` / `daily_rollup` / `feedbacks` / `feedback_screenshots`
-以及 **`device_version`**（v1.18 起纳入，`LENGTH(device_id)+LENGTH(max_version)`）。
+所以线上 `store_mb` 通常是 `estimated`（按内容长度估算，不含索引/数字列开销，偏低）。
+PRAGMA 探测结果按 isolate 记忆：失败后不再每次重试，只 `logOnce` 告警一次。
+`estimated` 口径包含 `events`（含 `user_id` 列）、`first_seen`、`daily_rollup`、`feedbacks`、
+`feedback_screenshots`（含 base64）、`device_version`、`users`（含 `avatar_data` 头像）、`gate`、
+`auth_tokens`、`verification_codes`、`auth_rate_limits`；逐表独立估算，任一表/列尚未迁移只跳过该表并记一次告警，
+其余表仍计入，不让整个估算变成 `unavailable`。
+
+⚠️ **`/healthz` 不再在请求热路径做重统计**：`store_mb`、`backlog_rows`、反馈计数、
+`device_version` 清理候选等由每日 cron 计算后写入 `health_cache`（`key='healthz'`），
+公开 `/healthz` 只读该缓存；缓存缺失/过期（48h TTL）/表缺失/内容损坏时安全降级为固定类型默认值
+（`store_mb=null`、`store_mb_source="unavailable"`、计数为 0、`health_cache_stale=true`），绝不返回 500。
 
 ### 存储闸门（`GATE_RETENTION_BACKLOG_ROWS`）
 

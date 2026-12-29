@@ -63,6 +63,9 @@ function estimateOnlyD1(db: D1Memory): D1Database {
       }
       return (db as unknown as D1Database).prepare(sql);
     },
+    batch(statements: Parameters<D1Memory["batch"]>[0]) {
+      return db.batch(statements);
+    },
   } as unknown as D1Database;
 }
 
@@ -161,6 +164,8 @@ test("cron 默认只 dry-run 计数并保留 device_version；显式开启只删
 test("/healthz 暴露 device_version dry-run 字段，store_mb 估算包含 device_version 体积且原有字段不变", async () => {
   const db = new D1Memory(schema);
   const dbForEstimate = estimateOnlyD1(db);
+  // 新契约：/healthz 只读 cron 写入的 health_cache，先跑一次 cron 生成快照
+  await runScheduled(makeEnv(db, { DB: dbForEstimate }));
   const before = await getHealth(db, { DB: dbForEstimate });
   assert.equal(before.ok, true);
   assert.equal(before.store_mb_source, "estimated");
@@ -195,6 +200,7 @@ test("/healthz 暴露 device_version dry-run 字段，store_mb 估算包含 devi
     .prepare("INSERT INTO device_version (device_id, max_version, updated_at) VALUES (?1, ?2, ?3)")
     .run("old-big-device", big, oldUpdatedAt);
 
+  await runScheduled(makeEnv(db, { DB: dbForEstimate }));
   const after = await getHealth(db, { DB: dbForEstimate });
   const afterMb = Number(after.store_mb);
   assert.ok(afterMb > beforeMb, `device_version 体积应纳入 store_mb（${beforeMb} → ${afterMb}）`);

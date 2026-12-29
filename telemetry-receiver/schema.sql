@@ -174,3 +174,12 @@ CREATE TABLE IF NOT EXISTS auth_rate_limits (
   window_start INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
 );
+
+-- /healthz 观测缓存（单行 key='healthz'）：由每日 cron 写入重统计结果
+-- （store_mb / 超期 backlog / 反馈计数 / device_version 清理候选），
+-- 公开 /healthz 只读这一行，不在热路径做全表扫；缓存缺失/过期/表缺失时安全降级。
+CREATE TABLE IF NOT EXISTS health_cache (
+  key        TEXT PRIMARY KEY,
+  payload    TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
