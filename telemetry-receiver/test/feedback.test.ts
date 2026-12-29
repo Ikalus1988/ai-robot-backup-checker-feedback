@@ -687,7 +687,7 @@ test("CSV 导出中和公式注入前缀，覆盖标题/描述/姓名/邮箱/联
     feedback_id: dangerousId,
     ...dangerous,
     screenshots: [],
-  }));
+  }), { "cf-connecting-ip": "203.0.113.88" });
   assert.equal(created.status, 201);
 
   const note = "=4+4 @SUM(A1:A2)";

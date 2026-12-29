@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.30**，含反馈管理 API body/导出上限/非法路径编码加固、OTP/离线许可/Resend secrets 配置文档与本地模板补齐、`resolveStaleExe` 并发 CAS 防版本降级、`markVersionBelowMax` 游标分页防饥饿、全站 `nosniff` 与看板/反馈 `Cache-Control: private, no-store`、看板身份查询 90 天时间窗与多样本选样、反馈列表服务端分组统计与分页、`/healthz` 字段表补漏、`/healthz` 改为只读 cron 健康缓存、`store_mb` 估算补全 users/账号/闸门等表、PRAGMA 不可用按 isolate 只探测并告警一次、验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.31**，含反馈限流桶键加固（合法 UUID 才作 per-device 键，非法/缺失回退来源 IP 桶，缺 IP 直接拒绝）、反馈管理 API body/导出上限/非法路径编码加固、OTP/离线许可/Resend secrets 配置文档与本地模板补齐、`resolveStaleExe` 并发 CAS 防版本降级、`markVersionBelowMax` 游标分页防饥饿、全站 `nosniff` 与看板/反馈 `Cache-Control: private, no-store`、看板身份查询 90 天时间窗与多样本选样、反馈列表服务端分组统计与分页、`/healthz` 字段表补漏、`/healthz` 改为只读 cron 健康缓存、`store_mb` 估算补全 users/账号/闸门等表、PRAGMA 不可用按 isolate 只探测并告警一次、验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -302,10 +302,15 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 ### 限流与闸门
 
 - 每 isolate 每分钟 `FEEDBACK_RATE_LIMIT_PER_MIN`（当前 30），超了 **429 + `retry_after`**（`scope:"per-isolate"`）。
-- 每设备每小时 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（当前 10），超了 **429**（`scope:"per-device"`）。
-- **缺 `device_id` 不再跳过限流**：改走更严的来源桶（按 CF `cf-connecting-ip` 的内存计数，
-  **不落 IP 入库**），上限 `FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR`（默认 5）与设备上限取较小值；
-  超限 **429**（`scope:"no-device"`）。
+- 每设备每小时 `FEEDBACK_DEVICE_LIMIT_PER_HOUR`（当前 10）：**只有合法 UUID 形态的 `device_id`**
+  （v1–v8、大小写不敏感，与遥测 `device_id` 同口径；桶键按小写归一）才作为 per-device 桶键，
+  超限 429 与错误响应保持既有行为（合法 UUID + `cf-connecting-ip` 的限额数值/响应不变）。
+- **非法/缺失 `device_id` 统一回退到来源 IP 桶**：按 CF `cf-connecting-ip` 做 isolate 内存计数
+  （**不落 IP 入库**），上限 `FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR`（默认 5）与设备上限取较小值；
+  轮换不同非法 `device_id` 仍共享同一 IP 桶，超限 **429**（`scope:"no-device"`）。
+- **既无合法 UUID `device_id` 又缺 `cf-connecting-ip`**：不再落入所有客户端共享的 `"unknown"` 桶，
+  而是直接拒绝 **400 `{"ok":false,"error":"missing_rate_limit_key"}`**（不写库、释放已占用的日闸门名额）；
+  合法 UUID `device_id` 即使未带 IP 头仍走 per-device 桶，行为不回归。
 - **独立日闸门 + paused 检查**（读取请求体/写库之前）：
   - `gate.paused=1`（遥测存储闸门）→ **503 `gate_paused`**（不占当日反馈名额）；
   - 反馈独立计数复用 `gate` 表的独立行 `day = "feedback:YYYY-MM-DD"`（与 `/api/send` 的日闸门互不挤占），

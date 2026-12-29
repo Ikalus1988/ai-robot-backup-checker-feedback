@@ -1,5 +1,28 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.31 变更（2026-12-29，C14.5 反馈限流桶键加固：非法/缺失 device_id 不得轮换绕过）**：
+> - **问题**：旧实现只要请求体带任意非空 `device_id` 就按该字符串进 per-device 桶，攻击者轮换
+>   随机非法 `device_id` 即可绕过每设备限流；缺失 `device_id` 且无 `cf-connecting-ip` 时全部客户端
+>   落入共享 `"unknown"` 桶（互相挤占且口径不清晰）。
+> - **修复**（`src/feedback.ts` `handleFeedbackPost`）：
+>   ① 只有符合仓库遥测同口径的合法 UUID（v1–v8、大小写不敏感）才作为 per-device 桶键
+>   （桶键 `device:<lowercase>` 归一大小写）；合法 UUID 的限额数值、429 响应结构/文案与既有行为不变。
+>   ② 非法/缺失 `device_id` 回退到来源 IP 桶（`nodevice:<cf-connecting-ip>`，仅 isolate 内存计数、
+>   不落 IP 入库），上限仍为 `min(FEEDBACK_NO_DEVICE_LIMIT_PER_HOUR, FEEDBACK_DEVICE_LIMIT_PER_HOUR)`；
+>   轮换不同非法 `device_id` 仍共享同一 IP 桶，超限 429 `scope:"no-device"`。
+>   ③ 既无合法 UUID 又缺 `cf-connecting-ip` 时直接拒绝
+>   `400 {"ok":false,"error":"missing_rate_limit_key"}`，不再落共享 `"unknown"` 桶；拒绝前释放已占用的
+>   反馈日闸门名额、不写库。
+> - **测试（正 + 负，防假绿）**：新增 `test/feedback-ratelimit-buckets.test.ts`（已纳入 `npm test`）：
+>   ① 同一 IP 轮换 3 个不同非法 device_id，limit=2 时恰 2×201 + 1×429 `scope:"no-device"`、DB 2 条、
+>   日闸门计数 2（不绕过且补偿正确）；
+>   ② 合法 UUID 回归：per-device limit/429 响应结构/文案不变、同 IP 不同合法设备互不影响、合法 UUID
+>   缺 IP 头仍正常、UUID 大小写不同共享同一桶；
+>   ③ 非法/缺失 device_id 且无 `cf-connecting-ip` 全部 400 `missing_rate_limit_key`、零入库、日闸门计数 0。
+>   旧代码上轮换非法 device_id 全 201、缺 IP 请求仍 201 入库，负控失败。既有 CSV 公式注入用例中故意使用
+>   非 UUID `device_id="=2+2"` 的请求补上测试来源 IP，保留该测试语义（非法 ID 仍可入库，只是限流走 IP 桶）。
+> - 未部署、不改生产数据/凭据/隐私政策；无 schema/迁移变更。
+>
 > **v1.30 变更（2026-12-29，C14.4 管理 API 输入/资源边界加固 + C14.8 认证 secrets/本地模板文档补齐）**：
 > - **C14.4a 反馈 PATCH body 上限**（`src/feedback.ts` `handleFeedbackPatch`）：
 >   改用仓库既有 `readBodyLimited` 流式限长读取，硬上限 **64KB**；超限返回
