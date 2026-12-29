@@ -105,3 +105,18 @@ enabled = true
 # INGEST_KEY 同样用 secret（`wrangler secret put INGEST_KEY`）：
 #   上报端必须带 `X-Ingest-Key: <key>` 头，否则一律 401；
 #   INGEST_KEY 未配置时服务端 **fail closed**（返 500，不放行）。
+
+# ── Secrets（全部用 wrangler secret put <NAME>，不要写进本文件 / 仓库）────────
+#   DASHBOARD_TOKEN    看板/管理 API 口令；未配置看板与管理 API fail closed。
+#   INGEST_KEY         上报端共享密钥；客户端带 X-Ingest-Key，未配置服务端 500（fail closed）。
+#   OTP_HMAC_SECRET    验证码 HMAC-SHA256 密钥（高熵随机串，至少 32 字节随机性）；
+#                      未配置时 /api/auth/otp/send 返回 500 EMAIL_NOT_CONFIGURED。
+#   LEASE_SIGNING_KEY  离线许可签名 P-256 私钥，格式为**单行 JSON JWK**
+#                      （kty="EC"、crv="P-256"、含 x/y/d base64url 字段）；
+#                      未配置/解析失败时 /healthz auth_enabled=false，refresh/verify 返回 500。
+#   RESEND_API_KEY     Resend 邮件 API key；未配置且本地未开 DEV_OTP_ECHO=1 时
+#                      邮箱 OTP 发码 500 EMAIL_NOT_CONFIGURED。
+#   MAIL_FROM / MAIL_REPLY_TO 是 [vars] 非 secret（见上方注释，可不配）。
+#   DEV_OTP_ECHO=1 仅限本地 .dev.vars / 单测联调，生产严禁配置（会回显验证码）。
+# ⚠️ /healthz 的 auth_enabled 只看 OTP_HMAC_SECRET + LEASE_SIGNING_KEY 是否都已配置且
+#    LEASE_SIGNING_KEY 可解析为 P-256 JWK（不反映 RESEND_API_KEY 是否缺失）。

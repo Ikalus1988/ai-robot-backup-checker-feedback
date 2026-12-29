@@ -8,7 +8,7 @@
 **本仓就是接收端与契约文档的共同正本**（源码在 `telemetry-receiver/`，契约在 `docs/`）：
 
 - `docs/telemetry-launch-plan.md` —— 上线计划书（顶部最新条目 **v3.16**；含 v3.4 鉴权响应语义等历史条目）
-- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.29**，含 `resolveStaleExe` 并发 CAS 防版本降级、`markVersionBelowMax` 游标分页防饥饿、全站 `nosniff` 与看板/反馈 `Cache-Control: private, no-store`、看板身份查询 90 天时间窗与多样本选样、反馈列表服务端分组统计与分页、`/healthz` 字段表补漏、`/healthz` 改为只读 cron 健康缓存、`store_mb` 估算补全 users/账号/闸门等表、PRAGMA 不可用按 isolate 只探测并告警一次、验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
+- `docs/telemetry-handoff.md` —— 实施交接书（当前 **v1.30**，含反馈管理 API body/导出上限/非法路径编码加固、OTP/离线许可/Resend secrets 配置文档与本地模板补齐、`resolveStaleExe` 并发 CAS 防版本降级、`markVersionBelowMax` 游标分页防饥饿、全站 `nosniff` 与看板/反馈 `Cache-Control: private, no-store`、看板身份查询 90 天时间窗与多样本选样、反馈列表服务端分组统计与分页、`/healthz` 字段表补漏、`/healthz` 改为只读 cron 健康缓存、`store_mb` 估算补全 users/账号/闸门等表、PRAGMA 不可用按 isolate 只探测并告警一次、验证码邮件发信地址可配置与 reply_to、反馈独立日闸门原子占额与失败补偿、反馈畸形截图元素只跳图不丢正文与 CSV 公式注入中和、cron rollup 窗口内覆盖重建（修复 `by_device_max` 升级后旧版本桶幽灵行）、`/api/send` 副作用顺序修复（400/429/204/paused 不写 `device_version`）、旧库迁移链/字段修复与部署顺序、OTP 发码/校验并发原子限流、`device_version` 保留期 dry-run、反馈通道鉴权/限流/闸门/保留期口径与 `?token=` 弃用提示）
 
 取当前文档直接读仓内文件；如需追溯历史版本用 `git log -- docs/telemetry-launch-plan.md docs/telemetry-handoff.md`。
 不再固定引用某个外部 commit SHA。本 README 讲「怎么跑起来」「当前实现口径」「哪些还没做完」。
@@ -285,9 +285,9 @@ X-Ingest-Key: <key>        # 可选：客户端本机有 telemetry.json 就带�
 | 端点 | 说明 |
 |---|---|
 | `GET /api/feedbacks?status=&kind=&limit=&offset=` | `{ok:true,total,limit,offset,stats:{by_status,by_kind},items:[…]}`；`limit` 最大 200，`offset` 用于分页；`total` 与 `stats` 为当前过滤条件下的全量统计（不是当前页），看板统计卡用服务端 `total`/`stats` 并支持上一页/下一页翻页（可查看第 201 条及以后） |
-| `PATCH /api/feedbacks/:feedback_id` | 更新 `status`（仅 `open`/`in_progress`/`resolved`）与 `admin_note` → `{ok:true,item}` |
-| `GET /api/feedbacks/:feedback_id/screenshots/:sid` | 图片二进制（`Content-Type` 正确、`Cache-Control: private`） |
-| `GET /api/export/feedbacks` | CSV（**UTF-8 BOM**，Excel 不乱码；含提交人、标题、描述、状态、版本、页面、时间） |
+| `PATCH /api/feedbacks/:feedback_id` | 更新 `status`（仅 `open`/`in_progress`/`resolved`）与 `admin_note` → `{ok:true,item}`；请求体硬上限 **64KB**（超限 `413 {"ok":false,"error":"too_large"}`），非法 JSON 仍 `400 bad_json` |
+| `GET /api/feedbacks/:feedback_id/screenshots/:sid` | 图片二进制（`Content-Type` 正确、`Cache-Control: private`）；路径含非法 URL 编码（如 `%E0%A4%A`）返回 `400 bad_path`（不 5xx） |
+| `GET /api/export/feedbacks` | CSV（**UTF-8 BOM**，Excel 不乱码；含提交人、标题、描述、状态、版本、页面、时间）；单次导出硬上限 **5000 条**：超过时返回 `413 {"ok":false,"error":"export_too_large","total":N,"max_rows":5000}`，**不静默截断/丢数据**；成功响应头带 `X-Feedback-Export-Rows` / `X-Feedback-Export-Max-Rows` / `X-Feedback-Export-Total` / `X-Feedback-Export-Truncated: false` |
 
 **CSV 导出公式注入防护（v1.24）**：CSV 全部单元格在双引号转义前统一中和——以 `=` / `+` / `-` / `@`
 开头（含前导空白、制表、换行、回车后再跟这些前缀），或直接以制表/回车/换行开头的单元格，最前面前置
@@ -520,10 +520,25 @@ cp wrangler.toml.example wrangler.local.toml
 npm run db:init:remote                 # 打到生产 D1（绑定名 DB + wrangler.local.toml；等价 wrangler d1 execute DB --remote --config wrangler.local.toml --file schema.sql）
 npm run db:init:local                  # 只建到本地 miniflare 库（开发用；配置取自 wrangler.local.toml）
 
-# 3) 设置两个 secret（都不进 vars、不进仓库）
-wrangler secret put DASHBOARD_TOKEN    # 看板口令
+# 3) 设置必需的 CF secrets（都不进 vars、不进仓库；本地开发写进 .dev.vars）
+wrangler secret put DASHBOARD_TOKEN    # 看板/管理 API 口令
 wrangler secret put INGEST_KEY         # 上报端共享密钥 → 客户端要用它
+wrangler secret put OTP_HMAC_SECRET    # 验证码 HMAC-SHA256 密钥（高熵随机串）
+wrangler secret put LEASE_SIGNING_KEY  # 离线许可签名 P-256 私钥：单行 JSON JWK（kty=EC, crv=P-256, 含 x/y/d base64url）
+wrangler secret put RESEND_API_KEY     # Resend 邮件 API key（邮箱验证码发信用）
 
+#    缺失时的行为（fail closed，不静默放行）：
+#      - 缺 OTP_HMAC_SECRET 或缺 RESEND_API_KEY（且未在本地开 DEV_OTP_ECHO=1）→
+#        POST /api/auth/otp/send 返回 500 EMAIL_NOT_CONFIGURED（消息分别为「服务端认证密钥未配置」/
+#        「服务端邮件发送服务尚未配置」）；
+#      - 缺 OTP_HMAC_SECRET 或 LEASE_SIGNING_KEY → POST /api/auth/otp/verify 返回 500 INVALID_INPUT；
+#        缺/坏 LEASE_SIGNING_KEY 还会让 /api/auth/refresh 等许可签发路径 500；
+#      - /healthz 的 auth_enabled 只看 OTP_HMAC_SECRET 与 LEASE_SIGNING_KEY 是否都已配置且
+#        LEASE_SIGNING_KEY 可解析为 P-256 JWK（不反映 RESEND_API_KEY 缺失）；不可用时 lease_pubkey=null。
+#      - LEASE_SIGNING_KEY 是最高敏感凭据（含私钥 d），绝不入库/打印日志；示例形态见 .dev.vars.example。
+#      - DEV_OTP_ECHO=1 仅限本地 .dev.vars / 单测联调（会回显 dev_otp 且不真正发信），
+#        ⚠️ 生产严禁配置（不要放进 wrangler.local.toml [vars]，也不要 wrangler secret put）。
+#
 # 3b) 可选：验证码邮件发信地址（MAIL_FROM / MAIL_REPLY_TO，走 [vars] 不是 secret）
 #     不配 = 保持现状（noreply@misakanet.org、不带 reply_to）。取值与上线顺序见
 #     wrangler.toml.example 的 [vars] 注释：发信子域在 Resend 验证 + SPF/DKIM/DMARC 配好之前不要设。
@@ -554,7 +569,7 @@ npx wrangler deploy --config wrangler.local.toml
 
 ```bash
 npm install                 # 装依赖（含 wrangler，见下）
-cp .dev.vars.example .dev.vars   # 填 INGEST_KEY / DASHBOARD_TOKEN
+cp .dev.vars.example .dev.vars   # 填 INGEST_KEY / DASHBOARD_TOKEN / OTP_HMAC_SECRET / LEASE_SIGNING_KEY / RESEND_API_KEY（按需）
 cp wrangler.toml.example wrangler.local.toml  # 填 account_id / database_id（本地 D1 绑定要靠它）
 npm run db:init:local       # 建本地库
 npm run dev                 # 起本地 Worker

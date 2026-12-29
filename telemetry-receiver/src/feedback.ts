@@ -56,6 +56,8 @@ export interface FeedbackEnv {
 
 // ── 契约常量（客户端已按这些上限实现，服务端再兜一遍）──────────
 const MAX_BODY = 4 * 1024 * 1024;        // 4MB：契约「总请求 ≤ 4MB」
+const MAX_PATCH_BODY = 64 * 1024;        // 管理 PATCH 请求体上限 64KB
+const FEEDBACK_EXPORT_MAX_ROWS = 5000;   // 单次 CSV 导出硬上限（超过明确报错，不静默截断）
 const MAX_SHOTS = 3;                     // 契约「最多 3 张」
 const MAX_SHOT_BASE64 = 750_000;         // 契约「单张 ≤ 750KB base64」（D1 单值上限 2MB，留足余量）
 const KIND_ENUM = ["bug", "suggestion", "question"] as const;
@@ -854,9 +856,17 @@ export async function handleFeedbackPatch(
   env: FeedbackEnv,
   feedbackId: string,
 ): Promise<Response> {
+  const read = await readBodyLimited(req, MAX_PATCH_BODY);
+  if (!read.ok) {
+    return json(413, {
+      ok: false,
+      error: "too_large",
+      message: `请求体超过 ${MAX_PATCH_BODY / 1024}KB 上限。`,
+    });
+  }
   let body: unknown;
   try {
-    body = await req.json();
+    body = JSON.parse(read.text);
   } catch {
     return json(400, { ok: false, error: "bad_json", message: "请求体不是合法 JSON。" });
   }
@@ -973,16 +983,37 @@ function csvCell(value: unknown): string {
 }
 
 export async function handleFeedbackExport(req: Request, env: FeedbackEnv): Promise<Response> {
+  const totalRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS c FROM feedbacks`,
+  ).first<{ c: number }>();
+  const total = Number(totalRow?.c ?? 0);
+  if (total > FEEDBACK_EXPORT_MAX_ROWS) {
+    const res = json(413, {
+      ok: false,
+      error: "export_too_large",
+      total,
+      max_rows: FEEDBACK_EXPORT_MAX_ROWS,
+      message:
+        `反馈总数 ${total} 条超过单次导出上限 ${FEEDBACK_EXPORT_MAX_ROWS} 条；` +
+        `不会静默截断/丢数据，请先缩窄数据范围后再导出。`,
+    });
+    res.headers.set("cache-control", "private, no-store");
+    res.headers.set("x-feedback-export-max-rows", String(FEEDBACK_EXPORT_MAX_ROWS));
+    res.headers.set("x-feedback-export-total", String(total));
+    res.headers.set("x-feedback-export-truncated", "false");
+    return res;
+  }
   const rows = await env.DB.prepare(
-    `SELECT ${FEEDBACK_COLUMNS} FROM feedbacks ORDER BY created_at DESC`,
-  ).all<FeedbackRow>();
+    `SELECT ${FEEDBACK_COLUMNS} FROM feedbacks ORDER BY created_at DESC LIMIT ?1`,
+  ).bind(FEEDBACK_EXPORT_MAX_ROWS).all<FeedbackRow>();
+  const exported = rows.results ?? [];
 
   const header = [
     "反馈ID", "类型", "状态", "标题", "提交人姓名", "提交人邮箱", "联系人",
     "应用版本", "系统", "页面", "截图数", "创建时间", "更新时间", "描述", "最近报错", "管理员备注", "设备ID",
   ];
   const lines = [header.map(csvCell).join(",")];
-  for (const r of rows.results ?? []) {
+  for (const r of exported) {
     lines.push([
       r.feedback_id, r.kind, r.status, r.title, r.user_name, r.user_email, r.contact,
       r.app_version, r.os_info, r.page, r.screenshot_cnt,
@@ -1000,6 +1031,10 @@ export async function handleFeedbackExport(req: Request, env: FeedbackEnv): Prom
       "content-type": "text/csv; charset=utf-8",
       "content-disposition": `attachment; filename="feedbacks-${stamp}.csv"`,
       "cache-control": "private, no-store",
+      "x-feedback-export-rows": String(exported.length),
+      "x-feedback-export-max-rows": String(FEEDBACK_EXPORT_MAX_ROWS),
+      "x-feedback-export-total": String(total),
+      "x-feedback-export-truncated": "false",
     },
   });
 }

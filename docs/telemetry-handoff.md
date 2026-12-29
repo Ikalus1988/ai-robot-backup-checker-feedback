@@ -1,5 +1,40 @@
 # 统计上线 · 实施交接书（给另一台电脑上的实施 agent）
 
+> **v1.30 变更（2026-12-29，C14.4 管理 API 输入/资源边界加固 + C14.8 认证 secrets/本地模板文档补齐）**：
+> - **C14.4a 反馈 PATCH body 上限**（`src/feedback.ts` `handleFeedbackPatch`）：
+>   改用仓库既有 `readBodyLimited` 流式限长读取，硬上限 **64KB**；超限返回
+>   `413 {"ok":false,"error":"too_large","message":"请求体超过 64KB 上限。"}`；
+>   非法 JSON 仍返回既有 `400 bad_json`，字段校验/状态错误码与更新语义不变。
+> - **C14.4b 反馈 CSV 导出硬上限**（`src/feedback.ts` `handleFeedbackExport`）：
+>   单次导出上限 **5000 条**；先 `COUNT(*)` 判断，超过上限返回
+>   `413 {"ok":false,"error":"export_too_large","total":N,"max_rows":5000}`，**不静默截断/丢数据**；
+>   查询改为 `ORDER BY created_at DESC LIMIT 5000` 防止一次性读入无界大字段；成功响应保持既有 CSV
+>   字段/UTF-8 BOM/CRLF 兼容，并在响应头标注
+>   `X-Feedback-Export-Rows` / `X-Feedback-Export-Max-Rows` / `X-Feedback-Export-Total` /
+>   `X-Feedback-Export-Truncated: false`（错误响应同样带 max/total 头）。
+> - **C14.4c 截图路径非法 URL 编码**（`src/index.ts`）：去掉路由回调里裸 `decodeURIComponent`，
+>   改为安全解码；`%E0%A4%A` 等非法编码不再抛 URIError 落入顶层 503，而是返回
+>   `400 {"ok":false,"error":"bad_path","message":"路径包含非法 URL 编码。"}`（仍先过看板口令鉴权）；
+>   PATCH 路径同样安全解码。
+> - **C14.8 部署 secrets 与本地模板文档**：`README.md` 部署步骤扩展为 5 个必需 secret
+>   （`DASHBOARD_TOKEN` / `INGEST_KEY` / `OTP_HMAC_SECRET` / `LEASE_SIGNING_KEY` / `RESEND_API_KEY`），
+>   写明 `LEASE_SIGNING_KEY` 为**单行 JSON P-256 私钥 JWK（kty=EC, crv=P-256, x/y/d base64url）**、
+>   `DEV_OTP_ECHO=1` 仅限本地 `.dev.vars`/单测（生产严禁），缺 secrets 时 `/api/auth/*` 返回
+>   500 `EMAIL_NOT_CONFIGURED` / `INVALID_INPUT`（fail closed）以及 `/healthz` `auth_enabled` 只看
+>   `OTP_HMAC_SECRET`+`LEASE_SIGNING_KEY` 的口径；`.dev.vars.example`、`wrangler.toml`、
+>   `wrangler.toml.example` 注释同步补齐（仅占位/说明，不含任何真实密钥）。
+> - **测试（正 + 负，防假绿）**：新增 `test/api-bounds-c14.test.ts`（已纳入 `npm test`）：
+>   ① PATCH 超过 64KB 返回 413 `too_large` 且不改库，恰好 64KB 边界可正常更新，非法 JSON 仍 400 `bad_json`；
+>   ② 构造 5000 条反馈导出 200 且 CSV 完整（5000 数据行）、响应头上限/行数正确；5001 条返回 413
+>   `export_too_large`、`total=5001/max_rows=5000`、不返回静默截断 CSV；
+>   ③ 带合法口令请求 `/api/feedbacks/%E0%A4%A/screenshots/%E0%A4%A` 返回 400 `bad_path` 非 5xx，
+>   PATCH 同理；
+>   ④ 文档断言 README/.dev.vars.example/wrangler.toml/wrangler.toml.example 包含四个 auth 配置名、
+>   P-256 JWK 说明、`DEV_OTP_ECHO` 仅本地、缺配置 500 行为与 `auth_enabled` 口径。
+>   旧代码上超 64KB body 不限长、5001 条导出仍返回 CSV（无上限）、非法 `%` 返回 503、文档缺项均会失败
+>   （已人工负控）。
+> - 未部署、不改生产数据/凭据/隐私政策；无 schema/迁移变更；导出列与既有 CSV 兼容性不变。
+>
 > **v1.29 变更（2026-12-29，C14.2 `resolveStaleExe` 并发降级竞态 + C14.3 `markVersionBelowMax` LIMIT 5000 饥饿 + C14.6 响应头加固）**：
 > - **C14.2 版本并发竞态修复**（`src/index.ts` `resolveStaleExe`）：
 >   旧实现在新设备并发首见时两个请求都读不到行，随后 `INSERT ... ON CONFLICT DO UPDATE SET max_version=excluded.max_version`
